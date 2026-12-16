@@ -196,6 +196,10 @@ impl<Op, E: std::error::Error + Send + Sync + 'static> Batch<Op, E> {
         self.batch.iter()
     }
 
+    pub(crate) fn iter_mut(&mut self) -> impl Iterator<Item = &mut (HandleId, Op)> {
+        self.batch.commands[self.batch.cursor..].iter_mut()
+    }
+
     /// Execute the batch and return results with typed errors.
     ///
     /// # Errors
@@ -261,6 +265,13 @@ impl Results {
     /// Takes the result stored under `id`, unconverted.
     pub(crate) fn take_id(&mut self, id: &HandleId) -> Option<CommandResult> {
         self.0.remove(id)
+    }
+
+    pub(crate) fn merge_missing_from(&mut self, other: Results) {
+        for (id, value) in other.0 {
+            self.0.entry(id).or_insert(value);
+        }
+        self.0.retain(|k, _| k.should_capture());
     }
 
     /// Takes a result from the set.
