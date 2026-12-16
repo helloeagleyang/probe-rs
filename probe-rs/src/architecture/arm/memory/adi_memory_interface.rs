@@ -650,6 +650,34 @@ impl<AP> MemoryInterface<ArmError> for ADIMemoryInterface<'_, AP>
 where
     AP: DapAccess,
 {
+    fn write_flash_algorithm_ram(&mut self, address: u64, data: &[u8]) -> Result<(), ArmError> {
+        if address.is_multiple_of(4)
+            && data.len() >= 256
+            && data.len().is_multiple_of(4)
+            && !self.memory_ap.has_large_address_extension()
+            && address
+                .checked_add(data.len() as u64)
+                .is_some_and(|end| end <= 1u64 << 32)
+        {
+            match self.interface.try_write_ram_bulk(
+                self.memory_ap.ap_address(),
+                address as u32,
+                data,
+            ) {
+                Ok(false) => {}
+                result => {
+                    self.trusted = false;
+                    result?;
+                    self.memory_ap.status(self.interface)?;
+                    self.epoch = self.interface.memory_ap_epoch();
+                    self.trusted = true;
+                    return Ok(());
+                }
+            }
+        }
+        self.write(address, data)
+    }
+
     /// Read a block of 64 bit words at `address`.
     ///
     /// The number of words read is `data.len()`.

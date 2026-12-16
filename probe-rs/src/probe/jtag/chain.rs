@@ -264,6 +264,10 @@ impl<'p> JtagChain<'p> {
         let params = self.probe.chain_state().chain_params;
         let drpre = params.drpre;
         let dr_len = dr.len();
+        if drpre == 0 && params.drpost == 0 {
+            batch.enter(TapState::ShiftDr);
+            return batch.exchange(dr.clone());
+        }
         let mut data = BitSequence::repeat(false, drpre);
         data.extend(dr);
         data.extend(&BitSequence::repeat(false, params.drpost));

@@ -13,6 +13,7 @@ use crate::architecture::riscv::communication_interface::{
     RiscvCommunicationInterface, RiscvDebugInterfaceState, RiscvError, RiscvInterfaceBuilder,
 };
 use crate::architecture::riscv::dtm::DtmAccess;
+use crate::core::memory_mapped_registers::MemoryMappedRegister;
 use crate::probe::DebugProbeError;
 use crate::probe::common::valid_idcode;
 use crate::probe::jtag::chain::JtagChain;
@@ -43,6 +44,12 @@ struct DtmState {
 /// from a JTAG transport.
 pub struct JtagDtmBuilder<'f> {
     chain: JtagChain<'f>,
+    idle_floor: u8,
+    idle_extra: u8,
+    wide_abstract_idle: bool,
+    progbuf_check_each: bool,
+    progbuf_pacing: Option<[u16; 2]>,
+    packed_cycle_limit: Option<usize>,
 }
 
 impl<'f> JtagDtmBuilder<'f> {
@@ -50,7 +57,44 @@ impl<'f> JtagDtmBuilder<'f> {
     pub fn new(probe: &'f mut dyn crate::probe::JtagChainAccess) -> Self {
         Self {
             chain: JtagChain::new(probe),
+            idle_floor: 0,
+            idle_extra: 0,
+            wide_abstract_idle: false,
+            progbuf_check_each: false,
+            progbuf_pacing: None,
+            packed_cycle_limit: None,
         }
+    }
+    pub(crate) fn with_idle_floor(mut self, idle_floor: u8) -> Self {
+        self.idle_floor = idle_floor;
+        self
+    }
+
+    pub(crate) fn with_idle_extra(mut self, idle_extra: u8) -> Self {
+        self.idle_extra = idle_extra;
+        self
+    }
+
+    pub(crate) fn with_wide_abstract_idle(mut self, enabled: bool) -> Self {
+        self.wide_abstract_idle = enabled;
+        self
+    }
+
+    pub(crate) fn with_checked_progbuf(
+        mut self,
+        clock_hz: Option<u32>,
+        packed_clocks: Option<usize>,
+    ) -> Self {
+        self.packed_cycle_limit = packed_clocks;
+        self.progbuf_check_each = clock_hz.is_some();
+        self.progbuf_pacing = clock_hz.filter(|&hz| hz != 0).and_then(|hz| {
+            // Budget 8 us for autoexec and 1 us for the following status scan.
+            let hz = u64::from(hz);
+            let command = u16::try_from((hz * 8).div_ceil(1_000_000)).ok()?;
+            let status = u16::try_from(hz.div_ceil(1_000_000)).ok()?;
+            Some([command, status])
+        });
+        self
     }
 }
 
@@ -68,8 +112,15 @@ impl<'probe> RiscvInterfaceBuilder<'probe> for JtagDtmBuilder<'probe> {
     {
         let dtm_state = state.dtm_state.downcast_mut::<DtmState>().unwrap();
 
+        let mut dtm = JtagDtm::new(self.chain, dtm_state);
+        dtm.idle_floor = self.idle_floor;
+        dtm.idle_extra = self.idle_extra;
+        dtm.wide_abstract_idle = self.wide_abstract_idle;
+        dtm.progbuf_check_each = self.progbuf_check_each;
+        dtm.progbuf_pacing = self.progbuf_pacing;
+        dtm.packed_cycle_limit = self.packed_cycle_limit;
         Ok(RiscvCommunicationInterface::new(
-            Box::new(JtagDtm::new(self.chain, dtm_state)),
+            Box::new(dtm),
             &mut state.interface_state,
         ))
     }
@@ -103,11 +154,26 @@ impl<'probe> RiscvInterfaceBuilder<'probe> for JtagDtmBuilder<'probe> {
 pub struct JtagDtm<'probe> {
     probe: JtagChain<'probe>,
     state: &'probe mut DtmState,
+    idle_floor: u8,
+    idle_extra: u8,
+    wide_abstract_idle: bool,
+    progbuf_check_each: bool,
+    progbuf_pacing: Option<[u16; 2]>,
+    packed_cycle_limit: Option<usize>,
 }
 
 impl<'probe> JtagDtm<'probe> {
     fn new(probe: JtagChain<'probe>, state: &'probe mut DtmState) -> Self {
-        Self { probe, state }
+        Self {
+            probe,
+            state,
+            idle_floor: 0,
+            idle_extra: 0,
+            wide_abstract_idle: false,
+            progbuf_check_each: false,
+            progbuf_pacing: None,
+            packed_cycle_limit: None,
+        }
     }
 
     fn tap_reset(&mut self) -> Result<(), DebugProbeError> {
@@ -169,17 +235,26 @@ impl<'probe> JtagDtm<'probe> {
     fn schedule_dmi_register_access_with_idle(
         &mut self,
         op: DmiOperation,
-        extra_idle: u8,
+        extra_idle: u16,
     ) -> Result<Handle<CommandResult>, RiscvError> {
         let bytes = op.to_byte_batch();
 
         let bit_size = self.state.abits + DMI_ADDRESS_BIT_OFFSET;
 
+        let idle_cycles = if self.wide_abstract_idle {
+            u16::from(self.state.idle_cycles).saturating_add(extra_idle)
+        } else {
+            u16::from(
+                self.state
+                    .idle_cycles
+                    .saturating_add(extra_idle.min(255) as u8),
+            )
+        };
         let handle = self.state.queued_commands.schedule(JtagWriteCommand {
             data: JtagWriteData {
                 address: DMI_ADDRESS,
                 data: BitSequence::from_bytes(&bytes, bit_size as usize),
-                idle_cycles: self.state.idle_cycles.saturating_add(extra_idle) as u32,
+                idle_cycles: idle_cycles.into(),
             },
             transform: |_, result| Self::transform_dmi_result(result).map(CommandResult::U32),
         });
@@ -189,6 +264,15 @@ impl<'probe> JtagDtm<'probe> {
     }
 
     fn execute_with_timeout(&mut self, timeout: Duration) -> Result<(), RiscvError> {
+        self.execute_with_timeout_after_setup(timeout, 0)
+            .map(|_| ())
+    }
+
+    fn execute_with_timeout_after_setup(
+        &mut self,
+        timeout: Duration,
+        setup_scans: usize,
+    ) -> Result<bool, RiscvError> {
         if !self.state.queued_commands.is_empty() && !self.state.last_is_nop {
             // The last request's status arrives on the next scan.
             self.schedule_dmi_register_access(DmiOperation::NoOp)?;
@@ -206,7 +290,7 @@ impl<'probe> JtagDtm<'probe> {
                     drop(checks);
                     drop(cmds);
                     self.state.jtag_results.merge_missing_from(r);
-                    return Ok(());
+                    return Ok(true);
                 }
                 Err(e) => {
                     match e.error {
@@ -215,11 +299,18 @@ impl<'probe> JtagDtm<'probe> {
                             match error {
                                 DmiOperationError::RequestInProgress => {
                                     self.clear_error_state()?;
+                                    self.state.idle_cycles =
+                                        self.state.idle_cycles.saturating_add(1);
 
                                     if pipelined {
+                                        // Capture N acknowledges request N-1. Sticky DMI
+                                        // BUSY blocks requests behind a failed setup.
+                                        if setup_scans != 0 && e.results.len() <= setup_scans {
+                                            return Ok(false);
+                                        }
                                         // The target may have already consumed part of a
-                                        // side-effecting read stream; do not replay it.
-                                        return Err(RiscvError::DtmOperationFailed);
+                                        // side-effecting stream; let its caller recover progress.
+                                        return Err(RiscvError::DtmOperationInProcess);
                                     }
 
                                     // A DMI scan reports the *previous* scan. The
@@ -228,8 +319,6 @@ impl<'probe> JtagDtm<'probe> {
                                     cmds.consume(e.results.len().saturating_sub(1));
                                     self.state.jtag_results.merge_missing_from(e.results);
 
-                                    self.state.idle_cycles =
-                                        self.state.idle_cycles.saturating_add(1);
                                     for (_, command) in cmds.iter_mut() {
                                         match command {
                                             JtagCommand::WriteRegister(write) => {
@@ -273,7 +362,7 @@ impl<'probe> JtagDtm<'probe> {
             }
         }
 
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -306,7 +395,9 @@ impl DtmAccess for JtagDtm<'_> {
         }
 
         // Setup the number of idle cycles between JTAG accesses
-        self.state.idle_cycles = idle_cycles as u8;
+        self.state.idle_cycles = (idle_cycles as u8)
+            .saturating_add(self.idle_extra)
+            .max(self.idle_floor);
         self.state.abits = abits;
 
         Ok(())
@@ -359,6 +450,27 @@ impl DtmAccess for JtagDtm<'_> {
         self.execute_with_timeout(JTAG_COMMAND_TIMEOUT)
     }
 
+    fn execute_no_replay(&mut self) -> Result<(), RiscvError> {
+        self.state.pipelined = true;
+        self.execute()
+    }
+
+    fn supports_sba_write_setup_in_batch(&self) -> bool {
+        self.packed_cycle_limit.is_some()
+    }
+
+    fn schedule_sba_batch_guard(&mut self) -> Result<(), RiscvError> {
+        if self.packed_cycle_limit.is_some() {
+            self.schedule_dmi_register_access(DmiOperation::NoOp)?;
+        }
+        Ok(())
+    }
+
+    fn execute_sba_write_batch(&mut self, setup_scans: usize) -> Result<bool, RiscvError> {
+        self.state.pipelined = true;
+        self.execute_with_timeout_after_setup(JTAG_COMMAND_TIMEOUT, setup_scans)
+    }
+
     fn schedule_write(
         &mut self,
         address: u64,
@@ -376,11 +488,28 @@ impl DtmAccess for JtagDtm<'_> {
         self.schedule_dmi_register_access(DmiOperation::NoOp)
     }
 
+    fn max_repeated_idle(&self) -> u16 {
+        if self.wide_abstract_idle {
+            u16::MAX - u16::from(self.state.idle_cycles)
+        } else {
+            u8::MAX.into()
+        }
+    }
+
     fn schedule_read_repeated(
         &mut self,
         address: u64,
         count: usize,
         extra_idle: u8,
+    ) -> Result<Vec<Handle<CommandResult>>, RiscvError> {
+        self.schedule_read_repeated_wide(address, count, extra_idle.into())
+    }
+
+    fn schedule_read_repeated_wide(
+        &mut self,
+        address: u64,
+        count: usize,
+        extra_idle: u16,
     ) -> Result<Vec<Handle<CommandResult>>, RiscvError> {
         if count == 0 {
             return Ok(Vec::new());
@@ -402,9 +531,102 @@ impl DtmAccess for JtagDtm<'_> {
         true
     }
 
+    fn progbuf_check_each(&self) -> bool {
+        self.progbuf_check_each
+    }
+
+    fn checked_progbuf_pacing(&self) -> Option<[u16; 2]> {
+        let pacing = self.progbuf_pacing?;
+        let limit = if self.wide_abstract_idle {
+            u16::MAX
+        } else {
+            u16::from(u8::MAX)
+        };
+        (u32::from(self.state.idle_cycles) + u32::from(pacing[0]) <= u32::from(limit))
+            .then_some(pacing)
+    }
+
+    fn checked_progbuf_batch_groups(&self, words: usize, [command, status]: [u16; 2]) -> usize {
+        let Some(limit) = self.packed_cycle_limit else {
+            return 64 / (words + 1);
+        };
+        // A DMI scan shifts 34 data/op bits plus the DMI address, with five
+        // TAP transition clocks. Reserve the two NOPs and the IR select.
+        let scan = self.state.abits as usize + 34 + 5 + usize::from(self.state.idle_cycles);
+        let group = (words + 1) * scan + usize::from(command) + words * usize::from(status);
+        let groups = limit.saturating_sub(2 * scan + usize::from(status) + 64) / group;
+        groups.clamp(1, 126 / (words + 1))
+    }
+
+    fn schedule_checked_progbuf_reads(
+        &mut self,
+        requests: &[(u64, u16)],
+        status_idle: u16,
+    ) -> Result<Vec<Handle<CommandResult>>, RiscvError> {
+        if self.packed_cycle_limit.is_some() {
+            // Allow the selected DMI IR and the TAP to settle before a new
+            // checked stream starts consuming DATA registers.
+            self.schedule_dmi_register_access_with_idle(DmiOperation::NoOp, status_idle)?;
+        }
+        self.schedule_read_sequence_wide(requests)
+    }
+
+    fn schedule_checked_progbuf_writes(
+        &mut self,
+        values: &[u32],
+        words: usize,
+        [command_idle, status_idle]: [u16; 2],
+    ) -> Result<Vec<Handle<CommandResult>>, RiscvError> {
+        debug_assert!(values.len().is_multiple_of(words));
+        if words > 1 && self.packed_cycle_limit.is_some() {
+            self.schedule_dmi_register_access_with_idle(DmiOperation::NoOp, status_idle)?;
+        }
+        let mut statuses = Vec::with_capacity(values.len() / words);
+        for (group, values) in values.chunks_exact(words).enumerate() {
+            for (index, &value) in values.iter().enumerate() {
+                let handle = self.schedule_dmi_register_access_with_idle(
+                    DmiOperation::Write {
+                        address: super::super::Data0::ADDRESS_OFFSET + index as u64,
+                        value,
+                    },
+                    if index + 1 == words {
+                        command_idle
+                    } else {
+                        status_idle
+                    },
+                )?;
+                if index == 0 && group != 0 {
+                    statuses.push(handle);
+                }
+            }
+            self.schedule_dmi_register_access_with_idle(
+                DmiOperation::Read {
+                    address: super::super::Abstractcs::ADDRESS_OFFSET,
+                },
+                status_idle,
+            )?;
+        }
+        if !values.is_empty() {
+            statuses.push(self.schedule_dmi_register_access(DmiOperation::NoOp)?);
+            self.state.pipelined = true;
+        }
+        Ok(statuses)
+    }
+
     fn schedule_read_sequence(
         &mut self,
         requests: &[(u64, u8)],
+    ) -> Result<Vec<Handle<CommandResult>>, RiscvError> {
+        let requests: Vec<_> = requests
+            .iter()
+            .map(|&(a, idle)| (a, u16::from(idle)))
+            .collect();
+        self.schedule_read_sequence_wide(&requests)
+    }
+
+    fn schedule_read_sequence_wide(
+        &mut self,
+        requests: &[(u64, u16)],
     ) -> Result<Vec<Handle<CommandResult>>, RiscvError> {
         let Some((&(first_address, first_idle), rest)) = requests.split_first() else {
             return Ok(Vec::new());
@@ -427,6 +649,17 @@ impl DtmAccess for JtagDtm<'_> {
     }
 
     fn schedule_write_sequence(&mut self, requests: &[(u64, u32, u8)]) -> Result<(), RiscvError> {
+        let requests: Vec<_> = requests
+            .iter()
+            .map(|&(a, v, idle)| (a, v, u16::from(idle)))
+            .collect();
+        self.schedule_write_sequence_wide(&requests)
+    }
+
+    fn schedule_write_sequence_wide(
+        &mut self,
+        requests: &[(u64, u32, u16)],
+    ) -> Result<(), RiscvError> {
         if requests.is_empty() {
             return Ok(());
         }
@@ -446,6 +679,15 @@ impl DtmAccess for JtagDtm<'_> {
         address: u64,
         values: &[u32],
         extra_idle: u8,
+    ) -> Result<(), RiscvError> {
+        self.schedule_write_repeated_wide(address, values, extra_idle.into())
+    }
+
+    fn schedule_write_repeated_wide(
+        &mut self,
+        address: u64,
+        values: &[u32],
+        extra_idle: u16,
     ) -> Result<(), RiscvError> {
         if values.is_empty() {
             return Ok(());
@@ -752,6 +994,7 @@ impl DtmAccess for TunneledJtagDtm<'_> {
 
     fn execute(&mut self) -> Result<(), RiscvError> {
         let mut cmds = std::mem::take(&mut self.state.queued_commands);
+        let no_replay = std::mem::take(&mut self.state.pipelined);
 
         let mut started = Instant::now();
         let mut previous_queue_len = cmds.len();
@@ -768,6 +1011,10 @@ impl DtmAccess for TunneledJtagDtm<'_> {
                             match error {
                                 DmiOperationError::RequestInProgress => {
                                     self.clear_error_state()?;
+
+                                    if no_replay {
+                                        return Err(RiscvError::DtmOperationFailed);
+                                    }
 
                                     // queue up the remaining commands when we retry
                                     cmds.consume(e.results.len());
@@ -806,6 +1053,16 @@ impl DtmAccess for TunneledJtagDtm<'_> {
             }
         }
 
+        Ok(())
+    }
+
+    fn execute_no_replay(&mut self) -> Result<(), RiscvError> {
+        if !self.state.queued_commands.is_empty() {
+            let completion = self.schedule_dmi_register_access(DmiOperation::NoOp)?;
+            self.state.pipelined = true;
+            self.execute()?;
+            self.read_deferred_result(completion)?;
+        }
         Ok(())
     }
 
@@ -1081,6 +1338,8 @@ mod tests {
         reads: Vec<u64>,
         writes: Vec<(u64, u32)>,
         max_idle: u32,
+        sba_cursor: u32,
+        sba_committed: Vec<(u32, u32)>,
     }
 
     impl DmiProbe {
@@ -1097,6 +1356,8 @@ mod tests {
                 reads: Vec::new(),
                 writes: Vec::new(),
                 max_idle: 0,
+                sba_cursor: 0,
+                sba_committed: Vec::new(),
             }
         }
     }
@@ -1178,6 +1439,15 @@ mod tests {
                                     };
                                 } else if operation == 2 {
                                     self.writes.push((address, (bits >> 2) as u32));
+                                    if !self.sticky {
+                                        let value = (bits >> 2) as u32;
+                                        if address == 0x39 {
+                                            self.sba_cursor = value;
+                                        } else if address == 0x3c {
+                                            self.sba_committed.push((self.sba_cursor, value));
+                                            self.sba_cursor += 4;
+                                        }
+                                    }
                                     if self.writes.len() == self.busy_on_write {
                                         self.sticky = true;
                                     }
@@ -1186,11 +1456,12 @@ mod tests {
                                     self.response = if self.sticky { 3 } else { 0 };
                                 }
                             }
-                            TapState::ShiftDr
-                                if self.ir == DTMCS_ADDRESS && bits & (1 << 16) != 0 =>
-                            {
-                                self.sticky = false;
-                                self.response = 0;
+                            TapState::ShiftDr if self.ir == DTMCS_ADDRESS => {
+                                response = 0x7071; // v0.13, 7 address bits, 7 idle clocks
+                                if bits & (1 << 16) != 0 {
+                                    self.sticky = false;
+                                    self.response = 0;
+                                }
                             }
                             _ => {}
                         }
@@ -1202,6 +1473,63 @@ mod tests {
             }
             Ok(results)
         }
+    }
+
+    #[test]
+    fn dtmcs_idle_is_added_before_the_existing_floor() {
+        for (extra, floor, expected) in [(0, 0, 7), (8, 0, 15), (8, 24, 24)] {
+            let mut probe = DmiProbe::new(usize::MAX);
+            let mut state = DtmState::default();
+            let mut dtm = JtagDtm::new(JtagChain::new(&mut probe), &mut state);
+            dtm.idle_extra = extra;
+            dtm.idle_floor = floor;
+            dtm.init().unwrap();
+            assert_eq!(dtm.state.idle_cycles, expected);
+            assert_eq!(dtm.state.abits, 7);
+        }
+    }
+
+    #[test]
+    fn repeated_dmi_requests_preserve_idle_counts_above_255() {
+        let mut probe = DmiProbe::new(usize::MAX);
+        let mut state = DtmState {
+            abits: 7,
+            idle_cycles: 15,
+            ..Default::default()
+        };
+        {
+            let mut dtm = JtagDtm::new(JtagChain::new(&mut probe), &mut state);
+            dtm.wide_abstract_idle = true;
+            let handles = dtm.schedule_read_repeated_wide(4, 2, 314).unwrap();
+            for handle in handles {
+                assert_eq!(
+                    dtm.read_deferred_result(handle).unwrap().into_u32(),
+                    0xa500_0004
+                );
+            }
+            dtm.schedule_write_repeated_wide(4, &[1, 2], 314).unwrap();
+            dtm.execute().unwrap();
+        }
+        assert_eq!(probe.max_idle, 329);
+        assert_eq!(probe.reads, [4, 4]);
+        assert_eq!(probe.writes, [(4, 1), (4, 2)]);
+    }
+
+    #[test]
+    fn legacy_repeated_idle_keeps_eight_bit_saturation() {
+        let mut probe = DmiProbe::new(usize::MAX);
+        let mut state = DtmState {
+            abits: 7,
+            idle_cycles: 15,
+            ..Default::default()
+        };
+        {
+            let mut dtm = JtagDtm::new(JtagChain::new(&mut probe), &mut state);
+            assert_eq!(dtm.max_repeated_idle(), 255);
+            dtm.schedule_write_repeated(4, &[1, 2], 250).unwrap();
+            dtm.execute().unwrap();
+        }
+        assert_eq!(probe.max_idle, 255);
     }
 
     #[test]
@@ -1235,7 +1563,8 @@ mod tests {
         };
         let mut dtm = JtagDtm::new(JtagChain::new(&mut probe), &mut state);
         let _handles = dtm.schedule_read_repeated(0x3c, 3, 0).unwrap();
-        assert!(matches!(dtm.execute(), Err(RiscvError::DtmOperationFailed)));
+        assert!(matches!(dtm.execute(), Err(RiscvError::DtmOperationInProcess)));
+        assert_eq!(dtm.state.idle_cycles, 1);
         assert_eq!(probe.reads, [0x3c, 0x3c, 0x3c]);
     }
 
@@ -1260,6 +1589,32 @@ mod tests {
     }
 
     #[test]
+    fn wide_register_sequence_preserves_idle_and_read_order() {
+        let mut probe = DmiProbe::new(usize::MAX);
+        let mut state = DtmState {
+            abits: 7,
+            idle_cycles: 15,
+            ..Default::default()
+        };
+        let mut dtm = JtagDtm::new(JtagChain::new(&mut probe), &mut state);
+        dtm.wide_abstract_idle = true;
+        let handles = dtm
+            .schedule_read_sequence_wide(&[(4, 0), (5, 300)])
+            .unwrap();
+        let values: Vec<_> = handles
+            .into_iter()
+            .map(|h| dtm.read_deferred_result(h).unwrap().into_u32())
+            .collect();
+        assert_eq!(values, [0xa500_0004, 0xa500_0005]);
+        dtm.schedule_write_sequence_wide(&[(4, 11, 0), (5, 22, 320)])
+            .unwrap();
+        dtm.execute().unwrap();
+        assert_eq!(probe.reads, [4, 5]);
+        assert_eq!(probe.writes, [(4, 11), (5, 22)]);
+        assert_eq!(probe.max_idle, 335);
+    }
+
+    #[test]
     fn dmi_busy_does_not_replay_a_side_effecting_write_stream() {
         let mut probe = DmiProbe::new(usize::MAX);
         probe.busy_on_write = 2;
@@ -1270,8 +1625,59 @@ mod tests {
         let mut dtm = JtagDtm::new(JtagChain::new(&mut probe), &mut state);
         dtm.schedule_write_sequence(&[(4, 11, 0), (5, 22, 0), (6, 33, 7)])
             .unwrap();
-        assert!(matches!(dtm.execute(), Err(RiscvError::DtmOperationFailed)));
+        assert!(matches!(dtm.execute(), Err(RiscvError::DtmOperationInProcess)));
+        assert_eq!(dtm.state.idle_cycles, 1);
         assert_eq!(probe.writes, [(4, 11), (5, 22), (6, 33)]);
+    }
+
+    #[test]
+    fn sba_busy_after_bus_address_advances_never_replays() {
+        let mut probe = DmiProbe::new(usize::MAX);
+        probe.busy_on_write = 2;
+        let mut state = DtmState {
+            abits: 7,
+            ..Default::default()
+        };
+        let mut dtm = JtagDtm::new(JtagChain::new(&mut probe), &mut state);
+        dtm.schedule_write(0x39, 0x20000).unwrap();
+        dtm.schedule_write(0x3c, 11).unwrap();
+        dtm.schedule_write(0x3c, 22).unwrap();
+        assert!(matches!(
+            dtm.execute_no_replay(),
+            Err(RiscvError::DtmOperationInProcess)
+        ));
+        assert_eq!(dtm.state.idle_cycles, 1);
+        assert_eq!(probe.sba_committed, [(0x20000, 11)]);
+        assert_eq!(probe.sba_cursor, 0x20004);
+        assert_eq!(probe.writes, [(0x39, 0x20000), (0x3c, 11), (0x3c, 22)]);
+    }
+
+    #[test]
+    fn packed_sba_write_distinguishes_setup_busy_from_data_busy() {
+        for busy_on_write in [1, 2, 3] {
+            let mut probe = DmiProbe::new(usize::MAX);
+            probe.busy_on_write = busy_on_write;
+            let mut state = DtmState {
+                abits: 7,
+                ..Default::default()
+            };
+            let mut dtm = JtagDtm::new(JtagChain::new(&mut probe), &mut state);
+            dtm.packed_cycle_limit = Some(32000);
+            dtm.schedule_sba_batch_guard().unwrap();
+            dtm.schedule_write(0x38, 0x50000).unwrap();
+            dtm.schedule_write(0x39, 0x20000).unwrap();
+            dtm.schedule_write(0x3c, 11).unwrap();
+            dtm.schedule_write(0x3c, 22).unwrap();
+            let _status = dtm.schedule_read(0x38).unwrap();
+            let outcome = dtm.execute_sba_write_batch(3);
+            if busy_on_write <= 2 {
+                assert!(!outcome.unwrap());
+                assert!(probe.sba_committed.is_empty());
+            } else {
+                assert!(matches!(outcome, Err(RiscvError::DtmOperationInProcess)));
+                assert_eq!(probe.sba_committed, [(0x20000, 11)]);
+            }
+        }
     }
 
     #[test]

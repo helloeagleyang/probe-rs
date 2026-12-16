@@ -72,6 +72,9 @@ pub enum RiscvError {
     /// An error during system bus access occurred.
     #[error("Error using system bus")]
     SystemBusAccess,
+    /// An SBA write stopped after data may already have reached the target.
+    #[error("System bus write may have partially completed: {0}")]
+    SystemBusWriteIncomplete(#[source] Box<RiscvError>),
     /// The given trigger type is not available for the address breakpoint.
     #[error("Unexpected trigger type {0} for address breakpoint.")]
     UnexpectedTriggerType(u32),
@@ -486,10 +489,11 @@ pub struct RiscvCommunicationInterfaceState {
     supports_autoexec: bool,
 
     /// Extra JTAG idle clocks learned after autoexec busy responses.
-    progbuf_read_idle: u8,
-    progbuf_write_idle: u8,
-    progbuf_multi_read_idle: u8,
-    progbuf_multi_write_idle: u8,
+    /// A wide count is needed when faster clocks exceed 255 cycles.
+    progbuf_read_idle: u16,
+    progbuf_write_idle: u16,
+    progbuf_multi_read_idle: u16,
+    progbuf_multi_write_idle: u16,
 
     /// Pointer to the configuration string
     confstrptr: Option<u128>,
@@ -2004,6 +2008,23 @@ impl<'state> RiscvCommunicationInterface<'state> {
         self.clear_abstract_command_error()
     }
 
+    fn verify_progbuf_cursor(&mut self, address: u64, bytes: u64) -> Result<(), RiscvError> {
+        let cursor = self.read_register_xlen(registers::S0)?;
+        let expected = address.wrapping_add(bytes);
+        let expected = if self.state.xlen_64 {
+            expected
+        } else {
+            u64::from(expected as u32)
+        };
+        if cursor != expected {
+            return Err(DebugProbeError::Other(format!(
+                "Program Buffer cursor {cursor:#x}, expected {expected:#x}"
+            ))
+            .into());
+        }
+        Ok(())
+    }
+
     fn cleanup_progbuf(&mut self, s0: bool, s1: bool) -> Result<(), RiscvError> {
         self.state.invalidate_progbuf_cache();
         self.stop_progbuf_autoexec()
@@ -2103,6 +2124,90 @@ impl<'state> RiscvCommunicationInterface<'state> {
         Ok(())
     }
 
+    fn next_progbuf_idle(&self, old: u16) -> u16 {
+        let max = self.dtm.max_repeated_idle();
+        // Finer steps reduce overshoot of the compact packet's idle limit.
+        let step = if max > u16::from(u8::MAX) {
+            old / 2
+        } else {
+            old
+        };
+        old.saturating_add(step).saturating_add(1).min(max)
+    }
+
+    fn checked_progbuf_status(&mut self, handle: Handle<CommandResult>) -> Result<(), RiscvError> {
+        let status = Abstractcs(self.dtm.read_deferred_result(handle)?.into_u32());
+        if status.busy() {
+            return Err(RiscvError::AbstractCommand(AbstractCommandErrorKind::Busy));
+        }
+        AbstractCommandErrorKind::parse(status)?;
+        Ok(())
+    }
+
+    fn read_checked_progbuf_batch<V: RiscvValue32>(
+        &mut self,
+        data: &mut [V],
+        words: usize,
+        [command_idle, status_idle]: [u16; 2],
+    ) -> Result<(), RiscvError> {
+        debug_assert!(data.len().is_multiple_of(words));
+        let mut requests = Vec::with_capacity(data.len() + data.len() / words);
+        for _ in data.chunks_exact(words) {
+            for index in 0..words {
+                let idle = if index + 1 == words {
+                    command_idle
+                } else {
+                    status_idle
+                };
+                requests.push((Data0::ADDRESS_OFFSET + index as u64, idle));
+            }
+            requests.push((Abstractcs::ADDRESS_OFFSET, status_idle));
+        }
+        let results = if words > 1 {
+            self.dtm
+                .schedule_checked_progbuf_reads(&requests, status_idle)?
+        } else {
+            self.dtm.schedule_read_sequence_wide(&requests)?
+        };
+        if results.len() != requests.len() {
+            return Err(
+                DebugProbeError::Other("missing Program Buffer read responses".into()).into(),
+            );
+        }
+        self.dtm.execute_no_replay()?;
+        let mut results = results.into_iter();
+        for group in data.chunks_exact_mut(words) {
+            for value in group {
+                let result = self.dtm.read_deferred_result(results.next().unwrap())?;
+                *value = V::from_register_value(result.into_u32());
+            }
+            self.checked_progbuf_status(results.next().unwrap())?;
+        }
+        Ok(())
+    }
+
+    fn write_checked_progbuf_batch<V: RiscvValue32>(
+        &mut self,
+        data: &[V],
+        words: usize,
+        pacing: [u16; 2],
+    ) -> Result<(), RiscvError> {
+        let values: Vec<_> = data.iter().map(|value| (*value).into()).collect();
+        let statuses = self
+            .dtm
+            .schedule_checked_progbuf_writes(&values, words, pacing)?;
+        if statuses.len() != data.len() / words {
+            return Err(
+                DebugProbeError::Other("missing Program Buffer write responses".into()).into(),
+            );
+        }
+        self.dtm.execute_no_replay()?;
+        for status in statuses {
+            self.checked_progbuf_status(status)?;
+        }
+        Ok(())
+    }
+
     fn read_multiple_autoexec<V: RiscvValue32>(
         &mut self,
         address: u64,
@@ -2124,15 +2229,27 @@ impl<'state> RiscvCommunicationInterface<'state> {
         //     which advances the pipeline by one position.
         //   Teardown: read DATA0 -> data[N-2], read S1 -> data[N-1]
         let loop_count = data_len.saturating_sub(2);
-        let chunk_size: usize = 128;
+        let pacing = self.dtm.checked_progbuf_pacing();
+        let chunk_size = if pacing.is_some() {
+            64
+        } else if self.dtm.progbuf_check_each() {
+            1
+        } else {
+            128
+        };
         let mut out_idx = 0;
 
         while out_idx < loop_count {
             let batch_end = core::cmp::min(out_idx + chunk_size, loop_count);
             let batch_len = batch_end - out_idx;
+            if let Some(pacing) = pacing {
+                self.read_checked_progbuf_batch(&mut data[out_idx..batch_end], 1, pacing)?;
+                out_idx = batch_end;
+                continue;
+            }
 
             let result_idxs = if self.dtm.supports_abstract_batching() {
-                self.dtm.schedule_read_repeated(
+                self.dtm.schedule_read_repeated_wide(
                     Data0::ADDRESS_OFFSET,
                     batch_len,
                     self.state.progbuf_read_idle,
@@ -2175,7 +2292,7 @@ impl<'state> RiscvCommunicationInterface<'state> {
                         return Err(RiscvError::AbstractCommand(AbstractCommandErrorKind::Busy));
                     }
                     let old_delay = self.state.progbuf_read_idle;
-                    self.state.progbuf_read_idle = old_delay.saturating_mul(2).saturating_add(1);
+                    self.state.progbuf_read_idle = self.next_progbuf_idle(old_delay);
                     if reliable == out_idx && self.state.progbuf_read_idle == old_delay {
                         return Err(RiscvError::AbstractCommand(AbstractCommandErrorKind::Busy));
                     }
@@ -2196,7 +2313,11 @@ impl<'state> RiscvCommunicationInterface<'state> {
         }
 
         // Teardown: disable autoexec, read final two values.
-        self.write_dm_register(Abstractauto(0))?;
+        if self.dtm.progbuf_check_each() {
+            self.stop_progbuf_autoexec()?;
+        } else {
+            self.write_dm_register(Abstractauto(0))?;
+        }
 
         let penult: Data0 = self.read_dm_register()?;
         data[data_len - 2] = V::from_register_value(penult.0);
@@ -2204,6 +2325,9 @@ impl<'state> RiscvCommunicationInterface<'state> {
         let last_val = self.read_register_xlen(registers::S1)? as u32;
         data[data_len - 1] = V::from_register_value(last_val);
 
+        if self.dtm.progbuf_check_each() {
+            self.verify_progbuf_cursor(address, data_len as u64 * V::WIDTH.byte_width() as u64)?;
+        }
         Ok(())
     }
 
@@ -2289,9 +2413,9 @@ impl<'state> RiscvCommunicationInterface<'state> {
                 .checked_mul(4)
                 .and_then(|length| address.checked_add(length))
                 .is_some_and(|end| end <= u32::MAX as u64)
-            && let Some(words) = self.progbuf_multiword_words::<V>(data.len())
+            && let Some((words, compressed)) = self.progbuf_multiword_layout::<V>(data.len())?
         {
-            offset = self.read_multiple_progbuf_multiword(address, data, words)?;
+            offset = self.read_multiple_progbuf_multiword(address, data, words, compressed)?;
             if offset == data.len() {
                 return Ok(());
             }
@@ -2301,40 +2425,102 @@ impl<'state> RiscvCommunicationInterface<'state> {
         self.read_multiple_progbuf_single(address, &mut data[offset..])
     }
 
-    /// Number of RV32 words one Program Buffer execution can move through the
-    /// hart-visible data window, or `None` when the single-word path applies.
-    fn progbuf_multiword_words<V: RiscvValue32>(&self, count: usize) -> Option<usize> {
+    /// Select the largest RV32 data window and the instruction encoding that fits it.
+    fn progbuf_multiword_layout<V: RiscvValue32>(
+        &mut self,
+        count: usize,
+    ) -> Result<Option<(usize, bool)>, RiscvError> {
+        let checked = self.dtm.checked_progbuf_pacing().is_some();
+        // Amortize the data-window setup and trigger verification on bulk transfers.
+        let min_words = if checked { 128 } else { 16 };
         if self.state.xlen_64
+            || (self.dtm.progbuf_check_each() && !checked)
             || std::mem::size_of::<V>() != 4
-            || count < 16
+            || count < min_words
             || !self.state.dataaccess
             || !self.state.supports_autoexec
-            || !self.state.memory_access_config.progbuf_multiword()
+            || (!checked && !self.state.memory_access_config.progbuf_multiword())
         {
-            return None;
+            return Ok(None);
         }
 
-        let dataaddr = self.progbuf_data_address()?;
+        let Some(dataaddr) = self.progbuf_data_address() else {
+            return Ok(None);
+        };
         let max_window = ((2048 - dataaddr) / 4) as usize;
-        let mut words = (self.state.data_register_count as usize)
+        let max_words = (self.state.data_register_count as usize)
             .min(self.state.datasize as usize)
             .min(4)
             .min(max_window);
+        let entries = self.state.progbuf_size as usize
+            - usize::from(!self.state.implicit_ebreak && self.state.progbuf_size != 0);
+        let full_words = max_words.min(entries.saturating_sub(1) / 2);
+        let compact_words = max_words.min(entries.saturating_mul(2).saturating_sub(1) / 3);
 
-        while words >= 2 {
-            let program_len = 2 * words + 1;
-            let fits = if self.state.implicit_ebreak {
-                program_len <= self.state.progbuf_size as usize
-            } else {
-                program_len < self.state.progbuf_size as usize
+        // Read misa only when C can increase the useful words per trigger.
+        if checked && compact_words >= 2 && compact_words > full_words {
+            let misa = match self.read_csr(Misa::ADDRESS_OFFSET as u16) {
+                Ok(misa) => misa,
+                Err(RiscvError::AbstractCommand(
+                    AbstractCommandErrorKind::NotSupported | AbstractCommandErrorKind::Exception,
+                )) => 0,
+                Err(error) => return Err(error),
             };
-            if fits {
-                return Some(words);
+            if HartIsa::from_misa(misa).is_some_and(|isa| isa.has_extension('C'))
+                && self.progbuf_data_trigger_supported(compact_words)?
+            {
+                return Ok(Some((compact_words, true)));
             }
-            words -= 1;
         }
 
-        None
+        if full_words < 2 || (checked && !self.progbuf_data_trigger_supported(full_words)?) {
+            return Ok(None);
+        }
+        Ok(Some((full_words, false)))
+    }
+
+    fn progbuf_multiword_program(
+        dataaddr: u32,
+        words: usize,
+        compressed: bool,
+        read: bool,
+    ) -> Vec<u32> {
+        let mut halfwords = Vec::with_capacity(4 * words + 2);
+        let wide = |bits: u32| [bits as u16, (bits >> 16) as u16];
+        for index in 0..words {
+            let offset = 4 * index as u32;
+            let window = dataaddr + offset;
+            // The compact register numbers for s0 and s1 are 0 and 1.
+            // In c.lw/c.sw, offsets 0, 4, 8, 12 use instruction bits 6 and 10.
+            let compact_offset = (((index & 1) << 6) | ((index >> 1) << 10)) as u16;
+            if read {
+                if compressed {
+                    halfwords.push(0x4004 | compact_offset); // c.lw s1, offset(s0)
+                } else {
+                    halfwords.extend(wide(assembly::lw(offset as u16, 8, 2, 9)));
+                }
+                halfwords.extend(wide(assembly::sw(window, 0, 2, 9)));
+            } else {
+                halfwords.extend(wide(assembly::lw(window as u16, 0, 2, 9)));
+                if compressed {
+                    halfwords.push(0xc004 | compact_offset); // c.sw s1, offset(s0)
+                } else {
+                    halfwords.extend(wide(assembly::sw(offset, 8, 2, 9)));
+                }
+            }
+        }
+        if compressed {
+            halfwords.push(0x0401 | ((words as u16 * 4) << 2)); // c.addi s0, 4*words
+            if !halfwords.len().is_multiple_of(2) {
+                halfwords.push(0x0001); // c.nop before the normal ebreak
+            }
+        } else {
+            halfwords.extend(wide(assembly::addi(8, 8, (4 * words) as i16)));
+        }
+        halfwords
+            .chunks_exact(2)
+            .map(|pair| u32::from(pair[0]) | (u32::from(pair[1]) << 16))
+            .collect()
     }
 
     fn progbuf_data_address(&self) -> Option<u32> {
@@ -2345,6 +2531,23 @@ impl<'state> RiscvCommunicationInterface<'state> {
             return None;
         }
         Some(address)
+    }
+
+    /// Verify that the hart supports the desired data-register autoexec bit
+    /// before the checked path touches any target memory.
+    fn progbuf_data_trigger_supported(&mut self, words: usize) -> Result<bool, RiscvError> {
+        let autoexec: Abstractauto = self.read_dm_register()?;
+        if autoexec.0 != 0 {
+            return Err(
+                DebugProbeError::Other("Program Buffer autoexec already armed".into()).into(),
+            );
+        }
+        let mut trigger = Abstractauto(0);
+        trigger.set_autoexecdata(1 << (words - 1));
+        self.write_dm_register(trigger)?;
+        let active = self.read_dm_register::<Abstractauto>();
+        self.stop_progbuf_autoexec()?;
+        Ok(active?.0 == trigger.0)
     }
 
     /// Execute the Program Buffer once without transferring a register. The
@@ -2361,6 +2564,7 @@ impl<'state> RiscvCommunicationInterface<'state> {
         address: u64,
         data: &mut [V],
         words: usize,
+        compressed: bool,
     ) -> Result<usize, RiscvError> {
         let groups = data.len() / words;
         if groups < 2 {
@@ -2370,12 +2574,7 @@ impl<'state> RiscvCommunicationInterface<'state> {
             return Ok(0);
         };
 
-        let mut program = Vec::with_capacity(2 * words + 2);
-        for index in 0..words {
-            program.push(assembly::lw((4 * index) as u16, 8, 2, 9));
-            program.push(assembly::sw(dataaddr + 4 * index as u32, 0, 2, 9));
-        }
-        program.push(assembly::addi(8, 8, (4 * words) as i16));
+        let program = Self::progbuf_multiword_program(dataaddr, words, compressed, true);
         self.schedule_setup_program_buffer(&program)?;
 
         // Prime group 0: s0 = address, then run the program once.
@@ -2434,9 +2633,24 @@ impl<'state> RiscvCommunicationInterface<'state> {
         autoexec: Abstractauto,
     ) -> Result<usize, RiscvError> {
         let groups = data.len() / words;
+        let pacing = self.dtm.checked_progbuf_pacing();
+        let max_groups = if let Some(pacing) = pacing {
+            self.dtm.checked_progbuf_batch_groups(words, pacing)
+        } else {
+            128 / words
+        };
         let mut first = 0;
         while first + 1 < groups {
-            let count = (groups - first - 1).min(128 / words);
+            let count = (groups - first - 1).min(max_groups);
+            if let Some(pacing) = pacing {
+                self.read_checked_progbuf_batch(
+                    &mut data[first * words..(first + count) * words],
+                    words,
+                    pacing,
+                )?;
+                first += count;
+                continue;
+            }
             let mut requests = Vec::with_capacity(count * words);
             for _ in 0..count {
                 for reg in 0..words {
@@ -2450,7 +2664,7 @@ impl<'state> RiscvCommunicationInterface<'state> {
                     ));
                 }
             }
-            let results = self.dtm.schedule_read_sequence(&requests)?;
+            let results = self.dtm.schedule_read_sequence_wide(&requests)?;
             match self.wait_for_abstract_idle(PROGBUF_TIMEOUT) {
                 Ok(()) => {
                     for (index, handle) in results.into_iter().enumerate() {
@@ -2466,7 +2680,7 @@ impl<'state> RiscvCommunicationInterface<'state> {
                     self.write_dm_register(Abstractauto(0))?;
                     self.clear_abstract_command_error()?;
                     let old = self.state.progbuf_multi_read_idle;
-                    self.state.progbuf_multi_read_idle = old.saturating_mul(2).saturating_add(1);
+                    self.state.progbuf_multi_read_idle = self.next_progbuf_idle(old);
                     if old == self.state.progbuf_multi_read_idle {
                         return Err(RiscvError::AbstractCommand(AbstractCommandErrorKind::Busy));
                     }
@@ -2478,11 +2692,18 @@ impl<'state> RiscvCommunicationInterface<'state> {
             }
         }
         // Drain the final group without triggering an out-of-range read.
-        self.write_dm_register(Abstractauto(0))?;
+        if pacing.is_some() {
+            self.stop_progbuf_autoexec()?;
+        } else {
+            self.write_dm_register(Abstractauto(0))?;
+        }
         for index in 0..words {
             data[first * words + index] = V::from_register_value(
                 self.read_dm_register_untyped(Data0::ADDRESS_OFFSET + index as u64)?,
             );
+        }
+        if pacing.is_some() {
+            self.verify_progbuf_cursor(address, (groups * words * 4) as u64)?;
         }
         Ok(groups * words)
     }
@@ -2668,39 +2889,95 @@ impl<'state> RiscvCommunicationInterface<'state> {
         }
 
         let start = Instant::now();
-        loop {
-            let mut sbcs = Sbcs(0);
-            // Reset busy error flag;
-            sbcs.set_sbbusyerror(true);
-            // `sberror` is sticky and blocks all accesses until it is cleared.
-            sbcs.set_sberror(0b111);
-            // Set correct access width
-            sbcs.set_sbaccess(V::WIDTH as u32);
-            sbcs.set_sbautoincrement(true);
+        let status = self.read_dm_register::<Sbcs>()?;
+        self.wait_for_sysbus_idle(status, start)?;
 
-            self.schedule_write_dm_register(sbcs)?;
+        let mut sbcs = Sbcs(0);
+        sbcs.set_sbbusyerror(true);
+        sbcs.set_sberror(0b111);
+        sbcs.set_sbaccess(V::WIDTH as u32);
+        sbcs.set_sbautoincrement(true);
+        let packed = self.dtm.supports_sba_write_setup_in_batch();
+        self.dtm.schedule_sba_batch_guard()?;
+        self.schedule_sba_write_setup(sbcs, address)?;
+        let mut setup_scans = if packed {
+            3 + usize::from(self.state.xlen_64)
+        } else {
+            self.dtm.execute()?;
+            0
+        };
 
-            if self.state.xlen_64 {
-                self.schedule_write_dm_register(Sbaddress1((address >> 32) as u32))?;
-            }
-            self.schedule_write_dm_register(Sbaddress0(address as u32))?;
-            for value in data {
-                self.schedule_write_large_dtm_register::<V, Sbdata>(*value)?;
-            }
+        let width = V::WIDTH.byte_width() as u64;
+        let mut written = 0;
+        let mut finish = || -> Result<(), RiscvError> {
+            loop {
+                for value in &data[written..] {
+                    self.schedule_write_large_dtm_register::<V, Sbdata>(*value)?;
+                }
 
-            // Check that the write was successful. The last write can still be in progress, and
-            // the next access clears the error that it reports.
-            let sbcs = self.read_dm_register::<Sbcs>()?;
-            let sbcs = self.wait_for_sysbus_idle(sbcs, Instant::now())?;
-            if sbcs.sberror() != 0 {
-                break Err(RiscvError::SystemBusAccess);
+                let retry = match self.dtm.execute_sba_write_batch(setup_scans) {
+                    Ok(true) => false,
+                    Ok(false) => {
+                        // Setup did not complete and no data write was accepted.
+                        // Confirm setup separately before trusting SBADDRESS.
+                        let status = self.read_dm_register::<Sbcs>()?;
+                        self.wait_for_sysbus_idle(status, start)?;
+                        self.schedule_sba_write_setup(sbcs, address)?;
+                        self.dtm.execute()?;
+                        setup_scans = 0;
+                        continue;
+                    }
+                    Err(RiscvError::DtmOperationInProcess) => true,
+                    Err(error) => return Err(error),
+                };
+                setup_scans = 0;
+                let status = self.read_dm_register::<Sbcs>()?;
+                let status = self.wait_for_sysbus_idle(status, start)?;
+                if status.sberror() != 0 || (!retry && status.sbbusyerror()) {
+                    return Err(RiscvError::SystemBusAccess);
+                }
+                if !retry {
+                    return Ok(());
+                }
+
+                // A successful SBA write advances SBADDRESS. Resume there
+                // after DMI BUSY instead of replaying accepted writes.
+                let bits = status.sbasize();
+                if !(1..=64).contains(&bits) {
+                    return Err(RiscvError::DtmOperationInProcess);
+                }
+                let mask = u64::MAX >> (64 - bits);
+                if data.len() as u64 > mask / width {
+                    return Err(RiscvError::DtmOperationInProcess);
+                }
+                let mut cursor = u64::from(self.read_dm_register::<Sbaddress0>()?.0);
+                if bits > 32 {
+                    cursor |= u64::from(self.read_dm_register::<Sbaddress1>()?.0) << 32;
+                }
+                let offset = cursor.wrapping_sub(address) & mask;
+                let index = offset / width;
+                if offset % width != 0 || !(written as u64..=data.len() as u64).contains(&index) {
+                    return Err(RiscvError::DtmOperationInProcess);
+                }
+                written = index as usize;
+                if status.sbbusyerror() {
+                    self.write_dm_register(sbcs)?;
+                }
+                if written == data.len() {
+                    return Ok(());
+                }
             }
-            if !sbcs.sbbusyerror() {
-                break Ok(());
-            }
-            tracing::debug!("System bus was busy while writing, repeating write");
-            self.wait_for_sysbus_idle(sbcs, start)?;
+        };
+        finish().map_err(|error| RiscvError::SystemBusWriteIncomplete(Box::new(error)))
+    }
+
+    fn schedule_sba_write_setup(&mut self, sbcs: Sbcs, address: u64) -> Result<(), RiscvError> {
+        self.schedule_write_dm_register(sbcs)?;
+        if self.state.xlen_64 {
+            self.schedule_write_dm_register(Sbaddress1((address >> 32) as u32))?;
         }
+        self.schedule_write_dm_register(Sbaddress0(address as u32))?;
+        Ok(())
     }
 
     /// Wait until `sbbusy` is clear, so that a system bus access can start again.
@@ -2885,18 +3162,32 @@ impl<'state> RiscvCommunicationInterface<'state> {
         // A write of DATA0 that arrives while the debug module is busy makes a `Busy` error
         // and it does not store the word. The status of the command therefore gets a test
         // after each group of words, and the group that lost a word runs again.
-        let chunk_size: usize = 128;
+        // ProbeX Raw JTAG can reach DATA0 again before autoexec completes.
+        // Separate triggers so a late or lost command cannot shift later writes.
+        let pacing = self.dtm.checked_progbuf_pacing();
+        let chunk_size = if pacing.is_some() {
+            64
+        } else if self.dtm.progbuf_check_each() {
+            1
+        } else {
+            128
+        };
         let mut index = 1;
 
         while index < data.len() {
             let chunk_end = core::cmp::min(index + chunk_size, data.len());
+            if let Some(pacing) = pacing {
+                self.write_checked_progbuf_batch(&data[index..chunk_end], 1, pacing)?;
+                index = chunk_end;
+                continue;
+            }
 
             if self.dtm.supports_abstract_batching() {
                 let values: Vec<u32> = data[index..chunk_end]
                     .iter()
                     .map(|value| (*value).into())
                     .collect();
-                self.dtm.schedule_write_repeated(
+                self.dtm.schedule_write_repeated_wide(
                     Data0::ADDRESS_OFFSET,
                     &values,
                     self.state.progbuf_write_idle,
@@ -2934,7 +3225,7 @@ impl<'state> RiscvCommunicationInterface<'state> {
                     }
 
                     let old_delay = self.state.progbuf_write_idle;
-                    self.state.progbuf_write_idle = old_delay.saturating_mul(2).saturating_add(1);
+                    self.state.progbuf_write_idle = self.next_progbuf_idle(old_delay);
                     if written == index && old_delay == self.state.progbuf_write_idle {
                         return Err(RiscvError::AbstractCommand(AbstractCommandErrorKind::Busy));
                     }
@@ -2952,8 +3243,14 @@ impl<'state> RiscvCommunicationInterface<'state> {
             }
         }
 
-        self.write_dm_register(Abstractauto(0))?;
-
+        if self.dtm.progbuf_check_each() {
+            self.stop_progbuf_autoexec()?;
+        } else {
+            self.write_dm_register(Abstractauto(0))?;
+        }
+        if self.dtm.progbuf_check_each() {
+            self.verify_progbuf_cursor(address, data.len() as u64 * width)?;
+        }
         Ok(())
     }
 
@@ -3024,9 +3321,9 @@ impl<'state> RiscvCommunicationInterface<'state> {
                 .checked_mul(4)
                 .and_then(|length| address.checked_add(length))
                 .is_some_and(|end| end <= u32::MAX as u64)
-            && let Some(words) = self.progbuf_multiword_words::<V>(data.len())
+            && let Some((words, compressed)) = self.progbuf_multiword_layout::<V>(data.len())?
         {
-            offset = self.write_multiple_progbuf_multiword(address, data, words)?;
+            offset = self.write_multiple_progbuf_multiword(address, data, words, compressed)?;
             if offset == data.len() {
                 return Ok(());
             }
@@ -3043,6 +3340,7 @@ impl<'state> RiscvCommunicationInterface<'state> {
         address: u64,
         data: &[V],
         words: usize,
+        compressed: bool,
     ) -> Result<usize, RiscvError> {
         let groups = data.len() / words;
         if groups < 2 {
@@ -3052,12 +3350,7 @@ impl<'state> RiscvCommunicationInterface<'state> {
             return Ok(0);
         };
 
-        let mut program = Vec::with_capacity(2 * words + 2);
-        for index in 0..words {
-            program.push(assembly::lw((dataaddr + 4 * index as u32) as u16, 0, 2, 9));
-            program.push(assembly::sw((4 * index) as u32, 8, 2, 9));
-        }
-        program.push(assembly::addi(8, 8, (4 * words) as i16));
+        let program = Self::progbuf_multiword_program(dataaddr, words, compressed, false);
         self.schedule_setup_program_buffer(&program)?;
 
         // Prime group 0: s0 first (clobbers data0), then reload the payload.
@@ -3117,9 +3410,24 @@ impl<'state> RiscvCommunicationInterface<'state> {
     ) -> Result<usize, RiscvError> {
         let groups = data.len() / words;
         let group_bytes = (words * 4) as u64;
+        let pacing = self.dtm.checked_progbuf_pacing();
+        let max_groups = if let Some(pacing) = pacing {
+            self.dtm.checked_progbuf_batch_groups(words, pacing)
+        } else {
+            128 / words
+        };
         let mut first = 1;
         while first < groups {
-            let count = (groups - first).min(128 / words);
+            let count = (groups - first).min(max_groups);
+            if let Some(pacing) = pacing {
+                self.write_checked_progbuf_batch(
+                    &data[first * words..(first + count) * words],
+                    words,
+                    pacing,
+                )?;
+                first += count;
+                continue;
+            }
             let mut requests = Vec::with_capacity(count * words);
             for group in first..first + count {
                 for reg in 0..words {
@@ -3134,7 +3442,7 @@ impl<'state> RiscvCommunicationInterface<'state> {
                     ));
                 }
             }
-            self.dtm.schedule_write_sequence(&requests)?;
+            self.dtm.schedule_write_sequence_wide(&requests)?;
             match self.wait_for_abstract_idle(PROGBUF_TIMEOUT) {
                 Ok(()) => first += count,
                 Err(RiscvError::AbstractCommand(AbstractCommandErrorKind::Busy)) => {
@@ -3152,7 +3460,7 @@ impl<'state> RiscvCommunicationInterface<'state> {
                         return Err(RiscvError::AbstractCommand(AbstractCommandErrorKind::Busy));
                     }
                     let old = self.state.progbuf_multi_write_idle;
-                    self.state.progbuf_multi_write_idle = old.saturating_mul(2).saturating_add(1);
+                    self.state.progbuf_multi_write_idle = self.next_progbuf_idle(old);
                     if next == first && old == self.state.progbuf_multi_write_idle {
                         return Err(RiscvError::AbstractCommand(AbstractCommandErrorKind::Busy));
                     }
@@ -3178,7 +3486,11 @@ impl<'state> RiscvCommunicationInterface<'state> {
                 Err(error) => return Err(error),
             }
         }
-        self.write_dm_register(Abstractauto(0))?;
+        if pacing.is_some() {
+            self.stop_progbuf_autoexec()?;
+        } else {
+            self.write_dm_register(Abstractauto(0))?;
+        }
         let cursor = self.read_register_xlen(registers::S0)?;
         if cursor != address + groups as u64 * group_bytes {
             return Err(RiscvError::AbstractCommand(AbstractCommandErrorKind::Busy));
@@ -3594,7 +3906,8 @@ impl<'state> RiscvCommunicationInterface<'state> {
         let Some(end) = address.checked_add(length.saturating_sub(1) as u64) else {
             return false;
         };
-        count > 1
+        count != 0
+            && (count > 1 || size == std::mem::size_of::<u32>())
             && self.dtm.supports_memory_access(progbuf)
             && address.is_multiple_of(size as u64)
             && (self.state.xlen_64 || end <= u32::MAX as u64)
@@ -3651,19 +3964,30 @@ impl<'state> RiscvCommunicationInterface<'state> {
         if !self.state.xlen_64 {
             valid_32bit_address(address)?;
         }
-        let result = match self.state.memory_access_method(V::WIDTH, address) {
-            MemoryAccessMethod::ProgramBuffer => self.perform_memory_read_progbuf(address)?,
-            MemoryAccessMethod::SystemBus => {
-                self.writeback_caches(address..address + V::WIDTH.byte_width() as u64)?;
+        let method = self.state.memory_access_method(V::WIDTH, address);
+        if method == MemoryAccessMethod::SystemBus {
+            self.writeback_caches(address..address + V::WIDTH.byte_width() as u64)?;
+        }
 
-                self.perform_memory_read_sysbus(address)?
-            }
+        let mut word = V::from_register_value(0);
+        if method != MemoryAccessMethod::AbstractCommand
+            && let Some(result) = self.try_read_multiple_block(
+                address,
+                std::slice::from_mut(&mut word),
+                method == MemoryAccessMethod::ProgramBuffer,
+            )
+        {
+            result?;
+            return Ok(word);
+        }
+
+        Ok(match method {
+            MemoryAccessMethod::ProgramBuffer => self.perform_memory_read_progbuf(address)?,
+            MemoryAccessMethod::SystemBus => self.perform_memory_read_sysbus(address)?,
             MemoryAccessMethod::AbstractCommand => {
                 self.perform_memory_read_abstract_cmd(address, false)?
             }
-        };
-
-        Ok(result)
+        })
     }
 
     fn read_multiple<V: RiscvValue32>(
@@ -3712,19 +4036,28 @@ impl<'state> RiscvCommunicationInterface<'state> {
         if !self.state.xlen_64 {
             valid_32bit_address(address)?;
         }
+        let word = std::slice::from_ref(&data);
         match self.state.memory_access_method(V::WIDTH, address) {
             MemoryAccessMethod::ProgramBuffer => {
-                self.perform_memory_write_progbuf(address, data)?
+                if let Some(result) = self.try_write_multiple_block(address, word, true) {
+                    result?;
+                } else {
+                    self.perform_memory_write_progbuf(address, data)?;
+                }
             }
             MemoryAccessMethod::SystemBus => {
                 let range = address..address + V::WIDTH.byte_width() as u64;
 
                 self.writeback_caches(range.clone())?;
-                self.perform_memory_write_sysbus(address, &[data])?;
+                if let Some(result) = self.try_write_multiple_block(address, word, false) {
+                    result?;
+                } else {
+                    self.perform_memory_write_sysbus(address, word)?;
+                }
                 self.invalidate_caches(range)?;
             }
             MemoryAccessMethod::AbstractCommand => {
-                self.perform_memory_write_abstract_cmd(address, &[data], false)?
+                self.perform_memory_write_abstract_cmd(address, word, false)?
             }
         };
 
@@ -4787,13 +5120,22 @@ mod tests {
         state.data_register_count = 4;
         state.progbuf_size = 8;
         state.supports_autoexec = true;
-        let interface = RiscvCommunicationInterface::new(Box::new(UnusedDtm), &mut state);
+        let mut interface = RiscvCommunicationInterface::new(Box::new(UnusedDtm), &mut state);
         interface.state.datasize = 1;
-        assert_eq!(interface.progbuf_multiword_words::<u32>(128), None);
+        assert_eq!(
+            interface.progbuf_multiword_layout::<u32>(128).unwrap(),
+            None
+        );
         interface.state.datasize = 2;
-        assert_eq!(interface.progbuf_multiword_words::<u32>(128), Some(2));
+        assert_eq!(
+            interface.progbuf_multiword_layout::<u32>(128).unwrap(),
+            Some((2, false))
+        );
         interface.state.datasize = 4;
-        assert_eq!(interface.progbuf_multiword_words::<u32>(128), Some(3));
+        assert_eq!(
+            interface.progbuf_multiword_layout::<u32>(128).unwrap(),
+            Some((3, false))
+        );
     }
 
     #[test]

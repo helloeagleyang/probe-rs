@@ -164,6 +164,29 @@ impl<'probe> WchLinkDtm<'probe> {
         }
     }
 
+    fn execute_pending(&mut self, retry: bool) -> Result<(), RiscvError> {
+        for (id, op) in std::mem::take(&mut self.state.pending) {
+            let result = if retry {
+                self.dmi_operation_with_retry(op, COMMAND_TIMEOUT)?
+            } else {
+                match self.perform_dmi_operation(op)? {
+                    Ok(value) => value,
+                    Err(_) => {
+                        self.clear_error_state()?;
+                        return Err(RiscvError::DtmOperationFailed);
+                    }
+                }
+            };
+            if let Some(handle_id) = id {
+                self.state
+                    .results
+                    .push(&handle_id, CommandResult::U32(result));
+            }
+        }
+
+        Ok(())
+    }
+
     fn dmi_operation_with_timeout(
         &mut self,
         op: DmiOperation,
@@ -219,16 +242,11 @@ impl DtmAccess for WchLinkDtm<'_> {
     }
 
     fn execute(&mut self) -> Result<(), RiscvError> {
-        for (id, op) in std::mem::take(&mut self.state.pending) {
-            let result = self.dmi_operation_with_retry(op, COMMAND_TIMEOUT)?;
-            if let Some(handle_id) = id {
-                self.state
-                    .results
-                    .push(&handle_id, CommandResult::U32(result));
-            }
-        }
+        self.execute_pending(true)
+    }
 
-        Ok(())
+    fn execute_no_replay(&mut self) -> Result<(), RiscvError> {
+        self.execute_pending(false)
     }
 
     fn schedule_write(

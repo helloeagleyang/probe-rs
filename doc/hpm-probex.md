@@ -31,6 +31,11 @@ transport = "cjtag" # or "jtag"
 mode = "raw"        # or "direct"
 ```
 
+With raw JTAG tunnel 1.3, the driver queries and logs the supported JTAG and
+cJTAG TCKC settings at info level. Firmware without the frequency capability
+continues through the legacy interface query. The reported values describe
+clock settings accepted by the probe.
+
 cJTAG requires firmware with the cJTAG backend enabled. Raw mode also requires
 the native JTAG sequence command; raw cJTAG additionally requires the raw
 cJTAG capability. The firmware performs the physical cJTAG activation, and

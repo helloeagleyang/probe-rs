@@ -252,6 +252,16 @@ pub(crate) trait DapTransport: Send + Debug {
     /// Write one AP register once for each of `values`.
     fn write_ap_repeated(&mut self, address: u8, values: &[u32]) -> Result<(), ArmError>;
 
+    /// Try an aligned native MEM-AP write in known RAM.
+    fn try_write_ram_bulk(
+        &mut self,
+        _ap: u8,
+        _address: u32,
+        _data: &[u8],
+    ) -> Result<bool, ArmError> {
+        Ok(false)
+    }
+
     /// The batch for a mix of AP accesses, if the transport has one.
     fn ap_batch(&mut self) -> Option<&mut dyn ApBatch> {
         None
@@ -1327,6 +1337,31 @@ fn same_run(a: &(u64, Option<u32>), b: &(u64, Option<u32>)) -> bool {
 }
 
 impl DapAccess for ArmCommunicationInterface {
+    fn try_write_ram_bulk(
+        &mut self,
+        ap: &FullyQualifiedApAddress,
+        address: u32,
+        data: &[u8],
+    ) -> Result<bool, ArmError> {
+        let ApAddress::V1(port) = ap.ap() else {
+            return Ok(false);
+        };
+        let dp = ap.dp();
+        if dp != DpAddress::Default || DapAccess::active_wire_protocol(self) != Some(WireProtocol::Swd) {
+            return Ok(false);
+        }
+        self.select_dp(dp)?;
+        let result = self.transport().try_write_ram_bulk(*port, address, data);
+        if !matches!(result, Ok(false)) {
+            // The probe selects the AP and changes CSW/TAR directly.
+            self.forget_memory_aps();
+            if let Some(state) = self.dps.get_mut(&dp) {
+                state.select_valid = false;
+            }
+        }
+        result
+    }
+
     fn read_raw_dp_register(
         &mut self,
         dp: DpAddress,

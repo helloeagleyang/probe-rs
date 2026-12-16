@@ -191,6 +191,17 @@ impl FullyQualifiedApAddress {
 /// are responsible for bank switching and AP selection, so one method call can result
 /// in multiple transactions on the wire, if necessary.
 pub trait DapAccess {
+    /// Try an aligned native write in a known RAM range. False permits fallback
+    /// only if no data was written.
+    fn try_write_ram_bulk(
+        &mut self,
+        _ap: &FullyQualifiedApAddress,
+        _address: u32,
+        _data: &[u8],
+    ) -> Result<bool, ArmError> {
+        Ok(false)
+    }
+
     /// Read a Debug Port register.
     ///
     /// Highest 4 bits of `addr` are interpreted as the bank number, implementations

@@ -36,6 +36,28 @@ pub trait DtmAccess: fmt::Debug {
     /// Execute scheduled dmi accesses
     fn execute(&mut self) -> Result<(), RiscvError>;
 
+    /// Execute a side-effecting batch once. Transports that retry DMI
+    /// operations in `execute` must override this barrier.
+    fn execute_no_replay(&mut self) -> Result<(), RiscvError> {
+        self.execute()
+    }
+
+    /// Whether a write batch can distinguish BUSY in its setup prefix.
+    fn supports_sba_write_setup_in_batch(&self) -> bool {
+        false
+    }
+
+    /// Add a harmless first scan before starting a packed SBA stream.
+    fn schedule_sba_batch_guard(&mut self) -> Result<(), RiscvError> {
+        Ok(())
+    }
+
+    /// Execute a write batch once. Return false if DMI BUSY prevented
+    /// completion of the setup prefix, before any SBA data write.
+    fn execute_sba_write_batch(&mut self, _setup_scans: usize) -> Result<bool, RiscvError> {
+        self.execute_no_replay().map(|()| true)
+    }
+
     /// Schedule a write to an address on the `dmi` bus.
     ///
     /// Returns None if the underlying transport protocol does
@@ -59,9 +81,77 @@ pub trait DtmAccess: fmt::Debug {
         (0..count).map(|_| self.schedule_read(address)).collect()
     }
 
+    /// Maximum idle clocks supported between repeated abstract commands.
+    fn max_repeated_idle(&self) -> u16 {
+        u8::MAX.into()
+    }
+
+    /// Schedule repeated reads with an extended idle count.
+    fn schedule_read_repeated_wide(
+        &mut self,
+        address: u64,
+        count: usize,
+        extra_idle: u16,
+    ) -> Result<Vec<Handle<CommandResult>>, RiscvError> {
+        let idle = u8::try_from(extra_idle).map_err(|_| {
+            DebugProbeError::Other("DTM repeated-read idle count exceeds its limit".into())
+        })?;
+        self.schedule_read_repeated(address, count, idle)
+    }
+
+    /// Schedule repeated writes with an extended idle count.
+    fn schedule_write_repeated_wide(
+        &mut self,
+        address: u64,
+        values: &[u32],
+        extra_idle: u16,
+    ) -> Result<(), RiscvError> {
+        let idle = u8::try_from(extra_idle).map_err(|_| {
+            DebugProbeError::Other("DTM repeated-write idle count exceeds its limit".into())
+        })?;
+        self.schedule_write_repeated(address, values, idle)
+    }
+
     /// Whether repeated abstract-command triggers can be batched with idle clocks.
     fn supports_abstract_batching(&self) -> bool {
         false
+    }
+
+    /// Return true if each autoexec trigger needs a separate completion check.
+    fn progbuf_check_each(&self) -> bool {
+        false
+    }
+
+    /// Extra idle clocks after the autoexec trigger and ABSTRACTCS, respectively.
+    fn checked_progbuf_pacing(&self) -> Option<[u16; 2]> {
+        None
+    }
+
+    /// Limit checked data-window bursts, including one status scan per group.
+    fn checked_progbuf_batch_groups(&self, words: usize, _pacing: [u16; 2]) -> usize {
+        64 / (words + 1)
+    }
+
+    /// Queue checked Program Buffer reads and their status snapshots.
+    fn schedule_checked_progbuf_reads(
+        &mut self,
+        requests: &[(u64, u16)],
+        _status_idle: u16,
+    ) -> Result<Vec<Handle<CommandResult>>, RiscvError> {
+        self.schedule_read_sequence_wide(requests)
+    }
+
+    /// Queue one status snapshot per autoexec trigger, preserving scan order.
+    fn schedule_checked_progbuf_writes(
+        &mut self,
+        _values: &[u32],
+        _words: usize,
+        _pacing: [u16; 2],
+    ) -> Result<Vec<Handle<CommandResult>>, RiscvError> {
+        Err(DebugProbeError::CommandNotSupportedByProbe {
+            command_name: "checked Program Buffer writes",
+        }
+        .into())
     }
 
     /// Queue register reads with the indicated extra idle clocks after each request.
@@ -81,6 +171,42 @@ pub trait DtmAccess: fmt::Debug {
             self.schedule_write(address, value)?;
         }
         Ok(())
+    }
+
+    /// Queue register reads with extended adaptive idle counts.
+    fn schedule_read_sequence_wide(
+        &mut self,
+        requests: &[(u64, u16)],
+    ) -> Result<Vec<Handle<CommandResult>>, RiscvError> {
+        let requests: Result<Vec<_>, _> = requests
+            .iter()
+            .map(|&(address, idle)| {
+                u8::try_from(idle).map(|idle| (address, idle)).map_err(|_| {
+                    DebugProbeError::Other("DTM read-sequence idle count exceeds its limit".into())
+                })
+            })
+            .collect();
+        self.schedule_read_sequence(&requests?)
+    }
+
+    /// Queue register writes with extended adaptive idle counts.
+    fn schedule_write_sequence_wide(
+        &mut self,
+        requests: &[(u64, u32, u16)],
+    ) -> Result<(), RiscvError> {
+        let requests: Result<Vec<_>, _> = requests
+            .iter()
+            .map(|&(address, value, idle)| {
+                u8::try_from(idle)
+                    .map(|idle| (address, value, idle))
+                    .map_err(|_| {
+                        DebugProbeError::Other(
+                            "DTM write-sequence idle count exceeds its limit".into(),
+                        )
+                    })
+            })
+            .collect();
+        self.schedule_write_sequence(&requests?)
     }
 
     /// Queue repeated writes to an autoexec register, with additional idle clocks.

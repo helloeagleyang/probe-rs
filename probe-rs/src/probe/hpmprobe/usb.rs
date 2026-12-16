@@ -9,7 +9,7 @@ use nusb::transfer::{Bulk, In, Out};
 use nusb::{Device, Interface, MaybeFuture};
 
 use super::protocol::{
-    self, HpmProbeError, LEGACY_PRODUCT_ID, MAX_FRAME_SIZE, MAX_PAYLOAD, PRODUCT_ID, VENDOR_ID,
+    self, HpmProbeError, LEGACY_PRODUCT_ID, MAX_PAYLOAD, PRODUCT_ID, USB_BUFFER_SIZE, VENDOR_ID,
 };
 
 const INTERFACE: u8 = 0;
@@ -23,7 +23,9 @@ pub(crate) struct HpmUsbTransport {
     reader: EndpointRead<Bulk>,
     writer: EndpointWrite<Bulk>,
     max_payload: usize,
+    max_response_payload: usize,
     failed: bool,
+    request_tag: u16,
 }
 
 impl fmt::Debug for HpmUsbTransport {
@@ -50,12 +52,12 @@ impl HpmUsbTransport {
 
         let reader = interface
             .endpoint::<Bulk, In>(EP_IN)?
-            .reader(MAX_FRAME_SIZE)
+            .reader(USB_BUFFER_SIZE)
             .with_num_transfers(4)
             .with_read_timeout(IO_TIMEOUT);
         let writer = interface
             .endpoint::<Bulk, Out>(EP_OUT)?
-            .writer(MAX_FRAME_SIZE)
+            .writer(USB_BUFFER_SIZE)
             .with_num_transfers(4)
             .with_write_timeout(IO_TIMEOUT);
 
@@ -66,11 +68,14 @@ impl HpmUsbTransport {
             writer,
             max_payload: MAX_PAYLOAD,
             failed: false,
+            request_tag: 0,
+            max_response_payload: MAX_PAYLOAD,
         })
     }
 
-    pub(crate) fn set_max_payload(&mut self, maximum: usize) {
-        self.max_payload = maximum.min(MAX_PAYLOAD);
+    pub(crate) fn set_limits(&mut self, request: usize, response: usize) {
+        self.max_payload = request;
+        self.max_response_payload = response;
     }
 
     pub(crate) fn max_payload(&self) -> usize {
@@ -85,7 +90,10 @@ impl HpmUsbTransport {
         if self.failed {
             return Err(HpmProbeError::SessionLost);
         }
-        let result = self.exchange_inner(tunnel, payload);
+        let tag = self.request_tag.wrapping_add(1).max(1);
+        let frame = protocol::encode_frame(tunnel, payload, tag, self.max_payload)?;
+        self.request_tag = tag;
+        let result = self.exchange_inner(tunnel, payload[0], &frame);
         if let Err(error) = &result
             && !matches!(error, HpmProbeError::Firmware { .. })
         {
@@ -96,59 +104,58 @@ impl HpmUsbTransport {
         result
     }
 
-    fn exchange_inner(&mut self, tunnel: u8, payload: &[u8]) -> Result<Vec<u8>, HpmProbeError> {
-        if payload.is_empty() {
-            return Err(HpmProbeError::Protocol("empty request payload".into()));
-        }
-        if payload.len() > self.max_payload {
-            return Err(HpmProbeError::Protocol(format!(
-                "request payload {} exceeds negotiated maximum {}",
-                payload.len(),
-                self.max_payload
-            )));
-        }
-
-        let frame = protocol::encode_frame(tunnel, payload);
-        self.writer.write_all(&frame)?;
-        // Each tunnel frame must end at a USB transfer boundary. submit_end
-        // emits the short packet / ZLP the firmware parser expects.
+    fn exchange_inner(
+        &mut self,
+        tunnel: u8,
+        opcode: u8,
+        frame: &[u8],
+    ) -> Result<Vec<u8>, HpmProbeError> {
+        self.writer.write_all(frame)?;
         self.writer.submit_end();
         self.writer.flush()?;
 
-        let mut header = [0u8; protocol::FRAME_HEADER_SIZE];
-        self.read_exact(&mut header)?;
-        let response_tunnel = header[0];
-        let flags = header[1];
-        let payload_len = u16::from_le_bytes([header[2], header[3]]) as usize;
-        if payload_len > self.max_payload {
-            return Err(HpmProbeError::Protocol(format!(
-                "response payload {payload_len} exceeds negotiated maximum {}",
-                self.max_payload
-            )));
+        let mut frame = [0; USB_BUFFER_SIZE];
+        let mut received = 0;
+        let mut expected = protocol::FRAME_HEADER_SIZE;
+        while received < expected {
+            received += self.read(&mut frame[received..])?;
+            if received >= protocol::FRAME_HEADER_SIZE {
+                let body_len = usize::from(u16::from_le_bytes([frame[4], frame[5]]));
+                if body_len > self.max_response_payload {
+                    return Err(HpmProbeError::Protocol(format!(
+                        "response body of {body_len} bytes exceeds negotiated limit {}",
+                        self.max_response_payload
+                    )));
+                }
+                expected = protocol::FRAME_HEADER_SIZE + body_len;
+            }
+        }
+        if received != expected {
+            return Err(HpmProbeError::Protocol(
+                "bytes after the response frame".into(),
+            ));
         }
 
-        let mut response = vec![0u8; payload_len];
-        self.read_exact(&mut response)?;
-
+        let response_tunnel = frame[0];
+        let flags = frame[1];
+        let response = &frame[6..received];
+        if u16::from_le_bytes([frame[2], frame[3]]) != self.request_tag {
+            return Err(HpmProbeError::Protocol("response tag mismatch".into()));
+        }
         if response_tunnel != tunnel {
             return Err(HpmProbeError::Protocol(format!(
                 "response tunnel 0x{response_tunnel:02x}, expected 0x{tunnel:02x}"
             )));
         }
-        if flags & !0x04 != 0x01 {
+        if response[1] > 0x0f || flags != if response[1] == 0 { 1 } else { 5 } {
             return Err(HpmProbeError::Protocol(format!(
                 "unexpected response flags 0x{flags:02x}"
             )));
         }
-        if response.len() < 2 {
-            return Err(HpmProbeError::Protocol(
-                "response does not contain opcode and status".into(),
-            ));
-        }
-        if response[0] != payload[0] {
+        if response[0] != opcode {
             return Err(HpmProbeError::Protocol(format!(
                 "response opcode 0x{:02x}, expected 0x{:02x}",
-                response[0], payload[0]
+                response[0], opcode
             )));
         }
         if response[1] != protocol::STATUS_OK {
@@ -160,15 +167,14 @@ impl HpmUsbTransport {
             });
         }
 
-        Ok(response)
+        Ok(response.to_vec())
     }
 
-    fn read_exact(&mut self, buf: &mut [u8]) -> Result<(), HpmProbeError> {
-        let mut offset = 0;
-        while offset < buf.len() {
-            match self.reader.read(&mut buf[offset..]) {
+    fn read(&mut self, buf: &mut [u8]) -> Result<usize, HpmProbeError> {
+        loop {
+            match self.reader.read(buf) {
                 Ok(0) => return Err(HpmProbeError::SessionLost),
-                Ok(read) => offset += read,
+                Ok(read) => return Ok(read),
                 Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
                 Err(error)
                     if matches!(
@@ -181,7 +187,6 @@ impl HpmUsbTransport {
                 Err(error) => return Err(HpmProbeError::Usb(error)),
             }
         }
-        Ok(())
     }
 }
 

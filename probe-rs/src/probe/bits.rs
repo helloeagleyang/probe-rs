@@ -42,16 +42,9 @@ impl BitSequence {
 
     /// Build a sequence from `bytes`, using `len` bits in LSB-first byte order.
     pub fn from_bytes(bytes: &[u8], len: usize) -> Self {
-        let mut sequence = Self::with_capacity(len);
-        for byte in bytes {
-            for i in 0..8 {
-                if sequence.len() == len {
-                    return sequence;
-                }
-                sequence.0.push(byte & (1 << i) != 0);
-            }
-        }
-        sequence
+        let mut bits = BitVec::from_slice(&bytes[..bytes.len().min(len.div_ceil(8))]);
+        bits.truncate(len);
+        Self(bits)
     }
 
     /// Build a sequence that repeats one bit value.
@@ -127,6 +120,25 @@ mod tests {
                 false, false, true, false, true, true, false, true, true, true,
             ]
         );
+    }
+
+    #[test]
+    fn from_bytes_handles_partial_and_short_inputs() {
+        let bytes = [0x96, 0xf1, 0x28, 0x6d, 0xaa, 0xc3, 0x55, 0xff];
+        for length in 0..=72 {
+            let expected: Vec<_> = bytes
+                .iter()
+                .flat_map(|byte| (0..8).map(move |bit| byte & (1 << bit) != 0))
+                .take(length)
+                .collect();
+            assert_eq!(
+                BitSequence::from_bytes(&bytes, length)
+                    .iter()
+                    .collect::<Vec<_>>(),
+                expected
+            );
+        }
+        assert!(BitSequence::from_bytes(&[], 41).is_empty());
     }
 
     #[test]

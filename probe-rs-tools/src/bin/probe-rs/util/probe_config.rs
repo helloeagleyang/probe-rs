@@ -495,6 +495,7 @@ mod tests {
             configs.resolve(&probe("34b7:8003")).driver,
             Some(DriverConfig::Hpmprobe(HpmProbeConfig {
                 transport: Some(HpmProbeTransport::Cjtag),
+                arm_bypass_ir: None,
                 mode: Some(HpmProbeMode::RawJtag),
             }))
         );
@@ -505,6 +506,26 @@ mod tests {
             transport = "swd"
         "#
         ));
+    }
+
+    #[test]
+    fn hpmprobe_native_arm_and_wch_settings_are_parsed() {
+        use probe_rs::probe::hpmprobe::HpmProbeTransport;
+
+        for (name, transport) in [
+            ("armswd", HpmProbeTransport::ArmSwd),
+            ("armjtag", HpmProbeTransport::ArmJtag),
+            ("wchsdi", HpmProbeTransport::WchSdi),
+            ("wchrvswd", HpmProbeTransport::WchRvswd),
+        ] {
+            let configs = configs(&format!(
+                "[\"34b7:8003\".driver]\ntype = \"hpmprobe\"\ntransport = \"{name}\"\n"
+            ));
+            let Some(DriverConfig::Hpmprobe(driver)) = configs.resolve(&probe("34b7:8003")).driver else {
+                panic!("missing ProbeX driver configuration for {name}");
+            };
+            assert_eq!(driver.transport, Some(transport));
+        }
     }
 
     #[test]

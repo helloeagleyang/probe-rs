@@ -88,7 +88,7 @@ fn memory_error(error: HpmProbeError) -> RiscvError {
 impl DtmAccess for HpmDtm<'_> {
     fn init(&mut self) -> Result<(), RiscvError> {
         let info = self.probe.interface_info().map_err(probe_error)?;
-        self.state.idcode = Some(info.idcode);
+        self.state.idcode = (!self.probe.uses_wch_dmi()).then_some(info.idcode);
         self.state.capabilities = info.capabilities;
         tracing::debug!(
             "HPM Prober DTM: protocol {}.{}, idcode {:#010x}, dtmcs {:#010x}",
@@ -109,6 +109,10 @@ impl DtmAccess for HpmDtm<'_> {
     }
 
     fn clear_error_state(&mut self) -> Result<(), RiscvError> {
+        if self.probe.uses_wch_dmi() {
+            // Direct WCH transactions have no JTAG DTMCS sticky status to clear.
+            return Ok(());
+        }
         self.probe.dmi_reset().map_err(probe_error)
     }
 
@@ -195,6 +199,9 @@ impl DtmAccess for HpmDtm<'_> {
     }
 
     fn read_idcode(&mut self) -> Result<Option<u32>, DebugProbeError> {
+        if self.probe.uses_wch_dmi() {
+            return Ok(None);
+        }
         if let Some(idcode) = self.state.idcode {
             return Ok(Some(idcode));
         }

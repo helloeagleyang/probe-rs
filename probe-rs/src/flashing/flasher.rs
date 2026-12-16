@@ -257,7 +257,7 @@ impl Flasher {
         // Load flash algorithm code into target RAM.
         tracing::debug!("Downloading algorithm code to {:#010x}", algo.load_address);
 
-        core.write(algo.load_address, algo.instructions.as_bytes())
+        core.write_flash_algorithm_ram(algo.load_address, algo.instructions.as_bytes())
             .map_err(FlashError::Core)?;
 
         let mut data = vec![0; algo.instructions.len()];
@@ -1203,7 +1203,9 @@ impl<'op, 'p, O: Operation> ActiveFlasher<'op, 'p, O> {
             Cow::Owned(bytes)
         };
 
-        self.core.write(address, &bytes).map_err(FlashError::Core)?;
+        self.core
+            .write_flash_algorithm_ram(address, &bytes)
+            .map_err(FlashError::Core)?;
 
         if let Some(t1) = t1 {
             tracing::info!(

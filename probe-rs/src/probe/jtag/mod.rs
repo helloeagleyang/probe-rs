@@ -25,7 +25,7 @@ pub mod chain;
 pub mod dap;
 pub use chain::JtagChain;
 
-use bitvec::{slice::BitSlice, vec::BitVec};
+use bitvec::{field::BitField, slice::BitSlice, vec::BitVec};
 
 use super::{
     Batch, BatchExecutionError, BitSequence, CommandResult, DebugProbe, DebugProbeError, Handle,
@@ -433,10 +433,10 @@ pub(crate) enum Step<'a> {
 /// An exchange with data that the batch follows with a move out of Shift takes the first step
 /// of that move with its last bit, so the move leaves that step out. `state` is the last state that a
 /// move reached, also when `emit` fails.
-pub(crate) fn walk_batch(
+pub(crate) fn walk_batch<'a>(
     state: &mut TapState,
-    batch: &JtagBatch,
-    mut emit: impl FnMut(Step<'_>) -> Result<(), DebugProbeError>,
+    batch: &'a JtagBatch,
+    mut emit: impl FnMut(Step<'a>) -> Result<(), DebugProbeError>,
 ) -> Result<(), DebugProbeError> {
     let ops: Vec<_> = batch.iter().collect();
     let mut skip = 0;
@@ -546,10 +546,12 @@ pub(crate) fn distribute_captures<'a>(
             ));
         };
         offset += len;
-        results.push(
-            id,
-            CommandResult::VecU8(captured_bits_to_bytes(bits.iter().map(|b| *b))),
-        );
+        let bytes = if (1..=64).contains(&len) {
+            bits.load_le::<u64>().to_le_bytes()[..len.div_ceil(8)].to_vec()
+        } else {
+            captured_bits_to_bytes(bits.iter().map(|b| *b))
+        };
+        results.push(id, CommandResult::VecU8(bytes));
     }
 
     Ok(results)
@@ -632,6 +634,27 @@ mod tests {
         TapState::PauseIr,
         TapState::PauseDr,
     ];
+
+    #[test]
+    fn captured_results_preserve_unaligned_and_long_scans() {
+        let mut batch = JtagBatch::new();
+        let mut captures = BitVec::new();
+        let mut handles = Vec::new();
+        let mut expected = Vec::new();
+        for len in [3, 41, 0, 64, 73] {
+            let sequence = BitSequence::from_bytes(
+                &[0x96, 0xa5, 0x3c, 0x81, 0x7e, 0xf0, 0x19, 0x55, 0xc3, 0x01],
+                len,
+            );
+            captures.extend(sequence.iter());
+            handles.push(batch.exchange(sequence.clone()));
+            expected.push(sequence);
+        }
+        let mut results = distribute_captures(batch.iter(), &captures, Results::new()).unwrap();
+        for (handle, sequence) in handles.into_iter().zip(expected) {
+            assert_eq!(results.take(handle).unwrap(), sequence);
+        }
+    }
 
     impl FullTapState {
         fn is_capture(self) -> bool {

@@ -5,6 +5,7 @@
 //! firmware's standard SBA or Program Buffer commands when probe-rs selects
 //! those engines.
 
+mod arm;
 mod jtag;
 pub(crate) mod protocol;
 mod usb;
@@ -44,7 +45,7 @@ pub enum HpmProbeMode {
     RawJtag,
 }
 
-/// Physical transport used for the JTAG protocol.
+/// Physical transport selected on ProbeX.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum HpmProbeTransport {
@@ -52,6 +53,15 @@ pub enum HpmProbeTransport {
     Jtag,
     /// Two-wire IEEE 1149.7 cJTAG.
     Cjtag,
+    /// WCH single-wire SDI.
+    WchSdi,
+    /// WCH RVSWD with short frames.
+    WchRvswd,
+    /// WCH RVSWD with long frames.
+    /// Native Arm ADIv5 over SWD.
+    ArmSwd,
+    /// Native Arm ADIv5 over JTAG.
+    ArmJtag,
 }
 
 impl HpmProbeTransport {
@@ -59,7 +69,36 @@ impl HpmProbeTransport {
         match self {
             Self::Jtag => protocol::JTAG_TRANSPORT,
             Self::Cjtag => protocol::CJTAG_TRANSPORT,
+            Self::ArmSwd => 3,
+            Self::ArmJtag => 4,
+            Self::WchSdi => 5,
+            Self::WchRvswd => 6,
         }
+    }
+
+    fn is_wch(self) -> bool {
+        matches!(self, Self::WchSdi | Self::WchRvswd)
+    }
+
+    fn arm_protocol(self) -> Option<WireProtocol> {
+        match self {
+            Self::ArmSwd => Some(WireProtocol::Swd),
+            Self::ArmJtag => Some(WireProtocol::Jtag),
+            _ => None,
+        }
+    }
+
+    fn validate_mode(self, mode: HpmProbeMode) -> Result<(), HpmProbeError> {
+        if (self.is_wch() || self.arm_protocol().is_some()) && mode != HpmProbeMode::Direct {
+            return Err(HpmProbeError::Protocol(
+                "WCH and native Arm transports require direct mode".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn configure_request(self, clock_hz: u32) -> [u8; 9] {
+        protocol::configure_request(self.id(), clock_hz)
     }
 }
 
@@ -69,8 +108,10 @@ impl HpmProbeTransport {
 pub struct HpmProbeConfig {
     /// Choose probe-accelerated commands or raw JTAG sequences.
     pub mode: Option<HpmProbeMode>,
-    /// Choose the physical JTAG transport.
+    /// Choose the physical debug transport.
     pub transport: Option<HpmProbeTransport>,
+    /// IR length of the single following TAP in BYPASS, or zero.
+    pub arm_bypass_ir: Option<u8>,
 }
 
 fn validate_memory_block_request(
@@ -159,6 +200,7 @@ pub struct HpmProbe {
     clock_hz: u32,
     configured: bool,
     release_needed: bool,
+    available_transports: u8,
     attached: bool,
     interface_info: Option<InterfaceInfo>,
     reset_line: ResetLine,
@@ -166,7 +208,10 @@ pub struct HpmProbe {
     physical_transport: HpmProbeTransport,
     jtag_state: JtagChainState,
     jtag_max_clocks: usize,
+    jtag_packed_cycles: bool,
+    jtag_dr41_batch: bool,
     jtag_failed: bool,
+    arm_bypass_ir: u8,
 }
 
 impl fmt::Debug for HpmProbe {
@@ -237,6 +282,7 @@ impl HpmProbe {
         physical_transport: HpmProbeTransport,
         configure_now: bool,
     ) -> Result<Self, HpmProbeError> {
+        physical_transport.validate_mode(mode)?;
         let mut probe = Self {
             transport,
             name,
@@ -244,6 +290,7 @@ impl HpmProbe {
             clock_hz: DEFAULT_SPEED_KHZ * 1_000,
             configured: false,
             release_needed: false,
+            available_transports: 0,
             attached: false,
             interface_info: None,
             reset_line: ResetLine::default(),
@@ -251,7 +298,10 @@ impl HpmProbe {
             physical_transport,
             jtag_state: JtagChainState::default(),
             jtag_max_clocks: 0,
+            jtag_packed_cycles: false,
+            jtag_dr41_batch: false,
             jtag_failed: false,
+            arm_bypass_ir: 0,
         };
 
         probe.handshake()?;
@@ -271,14 +321,31 @@ impl HpmProbe {
         }
         let mode = config.mode.unwrap_or(self.mode);
         let physical_transport = config.transport.unwrap_or(self.physical_transport);
-        if mode == self.mode && physical_transport == self.physical_transport {
+        physical_transport.validate_mode(mode)?;
+        self.check_transport(physical_transport)?;
+        let arm_bypass_ir = config.arm_bypass_ir.unwrap_or(self.arm_bypass_ir);
+        if arm_bypass_ir > 28
+            || (config.arm_bypass_ir.is_some() && physical_transport != HpmProbeTransport::ArmJtag)
+        {
+            return Err(DebugProbeError::Other(
+                "arm_bypass_ir requires armjtag and a value from 0 to 28".into(),
+            ));
+        }
+        if mode == self.mode
+            && physical_transport == self.physical_transport
+            && arm_bypass_ir == self.arm_bypass_ir
+        {
             return Ok(());
         }
         if mode == HpmProbeMode::RawJtag {
             self.init_raw_jtag(physical_transport)?;
         }
+        if self.configured && self.physical_transport != physical_transport {
+            self.release()?;
+        }
         self.mode = mode;
         self.physical_transport = physical_transport;
+        self.arm_bypass_ir = arm_bypass_ir;
         self.jtag_state = JtagChainState::default();
         if self.configured {
             self.configure_transport(self.clock_hz)?;
@@ -287,12 +354,21 @@ impl HpmProbe {
     }
 
     fn handshake(&mut self) -> Result<(), HpmProbeError> {
+        let limit = (protocol::MAX_PAYLOAD as u16).to_le_bytes();
         let response = self.transport.exchange(
             TUNNEL_CONTROL,
-            &[protocol::CONTROL_HELLO, 0x01, 0x01, 0x00, 0x00, 0x20],
+            &[protocol::CONTROL_HELLO, 2, 2, 0, limit[0], limit[1]],
         )?;
         let hello = protocol::parse_hello(&response)?;
-        self.transport.set_max_payload(hello.max_payload);
+        let response = self
+            .transport
+            .exchange(TUNNEL_CONTROL, &[protocol::CONTROL_GET_LIMITS])?;
+        let (request_limit, response_limit) = protocol::parse_limits(&response, hello.max_payload)?;
+        self.transport.set_limits(request_limit, response_limit);
+        let response = self
+            .transport
+            .exchange(TUNNEL_CONTROL, &[protocol::CONTROL_ENUM_DEBUG_TRANSPORTS])?;
+        self.available_transports = protocol::parse_debug_transports(&response)?;
         tracing::debug!(
             "HPM Prober protocol {}.{}, payload limit {}, nonce {:#010x}",
             hello.major,
@@ -303,8 +379,24 @@ impl HpmProbe {
         Ok(())
     }
 
+    fn check_transport(&self, transport: HpmProbeTransport) -> Result<(), HpmProbeError> {
+        if self.available_transports & (1 << (transport.id() - 1)) == 0 {
+            return Err(HpmProbeError::Protocol(format!(
+                "firmware does not offer the requested debug transport {transport:?}"
+            )));
+        }
+        Ok(())
+    }
+
     fn configure_transport(&mut self, clock_hz: u32) -> Result<u32, HpmProbeError> {
-        let payload = protocol::configure_request(self.physical_transport.id(), clock_hz);
+        self.check_transport(self.physical_transport)?;
+        if let Some(wire) = self.physical_transport.arm_protocol() {
+            self.attach_arm(wire, clock_hz)?;
+            self.clock_hz = clock_hz;
+            self.speed_khz = ((u64::from(clock_hz) + 500) / 1_000) as u32;
+            return Ok(clock_hz);
+        }
+        let payload = self.physical_transport.configure_request(clock_hz);
         // Firmware releases the previous transport before attempting a reconfiguration.
         self.configured = false;
         // Even a malformed or interrupted reply may follow a successful acquisition.
@@ -325,6 +417,10 @@ impl HpmProbe {
             self.configure_transport(self.clock_hz)?;
         }
         Ok(())
+    }
+
+    pub(crate) fn uses_wch_dmi(&self) -> bool {
+        self.physical_transport.is_wch()
     }
 
     pub(crate) fn interface_info(&mut self) -> Result<InterfaceInfo, HpmProbeError> {
@@ -541,13 +637,10 @@ impl DebugProbe for HpmProbe {
     }
 
     fn attach(&mut self) -> Result<(), DebugProbeError> {
-        if !self.configured {
-            if self.mode == HpmProbeMode::RawJtag {
-                self.jtag_state = JtagChainState::default();
-                self.init_raw_jtag(self.physical_transport)?;
-            }
-            self.ensure_configured()?;
+        if self.mode == HpmProbeMode::RawJtag && self.jtag_max_clocks == 0 {
+            self.init_raw_jtag(self.physical_transport)?;
         }
+        self.ensure_configured()?;
         self.attached = true;
         Ok(())
     }
@@ -583,18 +676,63 @@ impl DebugProbe for HpmProbe {
     }
 
     fn select_protocol(&mut self, protocol: WireProtocol) -> Result<(), DebugProbeError> {
+        if let Some(selected) = self.physical_transport.arm_protocol() {
+            return if selected == protocol {
+                Ok(())
+            } else {
+                Err(DebugProbeError::UnsupportedProtocol(protocol))
+            };
+        }
         match protocol {
             WireProtocol::Jtag => Ok(()),
-            WireProtocol::Swd => Err(DebugProbeError::UnsupportedProtocol(protocol)),
+            WireProtocol::Swd
+                if self.physical_transport == HpmProbeTransport::Jtag && !self.attached =>
+            {
+                self.release()?;
+                self.mode = HpmProbeMode::Direct;
+                self.physical_transport = HpmProbeTransport::ArmSwd;
+                Ok(())
+            }
+            _ => Err(DebugProbeError::UnsupportedProtocol(protocol)),
         }
     }
 
     fn active_protocol(&self) -> Option<WireProtocol> {
-        Some(WireProtocol::Jtag)
+        self.physical_transport
+            .arm_protocol()
+            .or_else(|| (!self.uses_wch_dmi()).then_some(WireProtocol::Jtag))
+    }
+
+    fn has_arm_interface(&self) -> bool {
+        self.physical_transport.arm_protocol().is_some()
+    }
+
+    fn try_get_arm_debug_interface<'probe>(
+        self: Box<Self>,
+        sequence: std::sync::Arc<dyn crate::architecture::arm::sequences::ArmDebugSequence>,
+    ) -> Result<
+        Box<dyn crate::architecture::arm::ArmDebugInterface + 'probe>,
+        (Box<dyn DebugProbe>, crate::architecture::arm::ArmError),
+    > {
+        if !self.has_arm_interface() {
+            return Err((
+                self,
+                crate::architecture::arm::ArmError::Probe(
+                    DebugProbeError::CommandNotSupportedByProbe {
+                        command_name: "Arm interface",
+                    },
+                ),
+            ));
+        }
+        Ok(crate::architecture::arm::ArmCommunicationInterface::create(
+            Box::new(arm::ArmTransport(self)),
+            sequence,
+            false,
+        ))
     }
 
     fn has_riscv_interface(&self) -> bool {
-        true
+        self.physical_transport.arm_protocol().is_none()
     }
 
     fn try_as_jtag_chain(&mut self) -> Option<JtagChain<'_>> {
@@ -614,9 +752,43 @@ impl DebugProbe for HpmProbe {
         >,
         crate::architecture::riscv::communication_interface::RiscvError,
     > {
+        if !self.has_riscv_interface() {
+            return Err(
+                crate::architecture::riscv::communication_interface::RiscvError::DebugProbe(
+                    DebugProbeError::CommandNotSupportedByProbe {
+                        command_name: "RISC-V interface",
+                    },
+                ),
+            );
+        }
         match self.mode {
             HpmProbeMode::Direct => Ok(Box::new(HpmProbeDtmBuilder::new(self))),
-            HpmProbeMode::RawJtag => Ok(Box::new(JtagDtmBuilder::new(self))),
+            HpmProbeMode::RawJtag => {
+                // Qualify the logical DMI Idle floor separately for each wire mode.
+                let idle_floor = match (self.physical_transport, self.clock_hz) {
+                    (HpmProbeTransport::Jtag, 50_000_000) if !self.jtag_dr41_batch => 24,
+                    (HpmProbeTransport::Cjtag, 50_000_000) => 16,
+                    _ => 0,
+                };
+                // Compact JTAG scans remove host/firmware gaps. Keep eight
+                // additional idle clocks after the DTMCS minimum; cJTAG and
+                // legacy sequence firmware retain their existing policy.
+                let four_wire = self.physical_transport == HpmProbeTransport::Jtag;
+                let compact_jtag = four_wire && self.jtag_dr41_batch;
+                let idle_extra = if compact_jtag { 8 } else { 0 };
+                let progbuf_clock = four_wire.then_some(self.clock_hz);
+                let packed_clocks = (four_wire && self.jtag_packed_cycles).then(|| {
+                    self.jtag_max_clocks
+                        .min(self.transport.max_payload().saturating_sub(4) * 4)
+                });
+                Ok(Box::new(
+                    JtagDtmBuilder::new(self)
+                        .with_idle_floor(idle_floor)
+                        .with_idle_extra(idle_extra)
+                        .with_wide_abstract_idle(compact_jtag)
+                        .with_checked_progbuf(progbuf_clock, packed_clocks),
+                ))
+            }
         }
     }
 
@@ -628,6 +800,21 @@ impl DebugProbe for HpmProbe {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wch_transport_configures_the_correct_framing() {
+        use HpmProbeTransport::*;
+        let clock = 250_000;
+        assert_eq!(
+            WchSdi.configure_request(clock),
+            [0x21, 5, 0, 0, 0, 0x90, 0xd0, 3, 0]
+        );
+        assert_eq!(
+            WchRvswd.configure_request(clock),
+            [0x21, 6, 0, 0, 0, 0x90, 0xd0, 3, 0]
+        );
+        assert!(WchSdi.validate_mode(HpmProbeMode::RawJtag).is_err());
+    }
 
     #[test]
     fn memory_requests_check_alignment_overflow_and_packet_limits() {

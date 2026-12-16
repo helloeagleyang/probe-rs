@@ -31,6 +31,11 @@ pub trait MemoryInterface<ERR = Error>
 where
     ERR: std::error::Error + From<InvalidDataLengthError> + From<MemoryNotAlignedError>,
 {
+    /// Upload loader code or data to a caller-validated RAM region.
+    fn write_flash_algorithm_ram(&mut self, address: u64, data: &[u8]) -> Result<(), ERR> {
+        self.write(address, data)
+    }
+
     /// Does this interface support native 64-bit wide accesses
     ///
     /// If false all 64-bit operations may be split into 32 or 8 bit operations.
@@ -407,6 +412,12 @@ where
     T: CoreMemoryInterface,
     Error: From<<T as CoreMemoryInterface>::ErrorType>,
 {
+    fn write_flash_algorithm_ram(&mut self, address: u64, data: &[u8]) -> Result<(), Error> {
+        self.memory_mut()
+            .write_flash_algorithm_ram(address, data)
+            .map_err(Error::from)
+    }
+
     fn supports_native_64bit_access(&mut self) -> bool {
         self.memory_mut().supports_native_64bit_access()
     }
