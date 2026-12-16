@@ -1347,7 +1347,9 @@ impl DapAccess for ArmCommunicationInterface {
             return Ok(false);
         };
         let dp = ap.dp();
-        if dp != DpAddress::Default || DapAccess::active_wire_protocol(self) != Some(WireProtocol::Swd) {
+        if dp != DpAddress::Default
+            || DapAccess::active_wire_protocol(self) != Some(WireProtocol::Swd)
+        {
             return Ok(false);
         }
         self.select_dp(dp)?;

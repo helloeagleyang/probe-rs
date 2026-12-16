@@ -521,7 +521,8 @@ mod tests {
             let configs = configs(&format!(
                 "[\"34b7:8003\".driver]\ntype = \"hpmprobe\"\ntransport = \"{name}\"\n"
             ));
-            let Some(DriverConfig::Hpmprobe(driver)) = configs.resolve(&probe("34b7:8003")).driver else {
+            let Some(DriverConfig::Hpmprobe(driver)) = configs.resolve(&probe("34b7:8003")).driver
+            else {
                 panic!("missing ProbeX driver configuration for {name}");
             };
             assert_eq!(driver.transport, Some(transport));

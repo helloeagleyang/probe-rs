@@ -1563,7 +1563,10 @@ mod tests {
         };
         let mut dtm = JtagDtm::new(JtagChain::new(&mut probe), &mut state);
         let _handles = dtm.schedule_read_repeated(0x3c, 3, 0).unwrap();
-        assert!(matches!(dtm.execute(), Err(RiscvError::DtmOperationInProcess)));
+        assert!(matches!(
+            dtm.execute(),
+            Err(RiscvError::DtmOperationInProcess)
+        ));
         assert_eq!(dtm.state.idle_cycles, 1);
         assert_eq!(probe.reads, [0x3c, 0x3c, 0x3c]);
     }
@@ -1625,7 +1628,10 @@ mod tests {
         let mut dtm = JtagDtm::new(JtagChain::new(&mut probe), &mut state);
         dtm.schedule_write_sequence(&[(4, 11, 0), (5, 22, 0), (6, 33, 7)])
             .unwrap();
-        assert!(matches!(dtm.execute(), Err(RiscvError::DtmOperationInProcess)));
+        assert!(matches!(
+            dtm.execute(),
+            Err(RiscvError::DtmOperationInProcess)
+        ));
         assert_eq!(dtm.state.idle_cycles, 1);
         assert_eq!(probe.writes, [(4, 11), (5, 22), (6, 33)]);
     }
